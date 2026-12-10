@@ -29,6 +29,8 @@ import {
   saveAiConfig,
   loadCachedAgyModels,
   saveCachedAgyModels,
+  loadHideIgnored,
+  saveHideIgnored,
 } from "./state.js";
 import { resolveTarget, buildReviewPrompt, dispatchReviewToAgent } from "./agent.js";
 import {
@@ -185,6 +187,7 @@ export default class PartialGithubPR extends View {
     this.filterTyping = false;
     this.filterQuery = "";
     this.extFilter = null;
+    this.hideIgnored = loadHideIgnored();
     this.lastTargetAddress = null;
     this.lastTargetStatus = null;
     this.reactionNote = null;
@@ -464,9 +467,9 @@ export default class PartialGithubPR extends View {
           if (!this.isCurrent(context)) return;
           this.repoReviewInstruction = repoInstr;
         }
-        syncBadge(this.review, this.repo.files.length);
+        const files = this.visibleBaseFiles();
+        syncBadge(this.review, files.length);
 
-        const files = this.repo.files;
         if (this.extFilter && !files.some((f) => fileExt(f.path) === this.extFilter)) {
           this.extFilter = null;
         }
@@ -521,7 +524,18 @@ export default class PartialGithubPR extends View {
     }
   }
 
+  visibleBaseFiles() {
+    const raw = this.repo?.files ?? [];
+    return this.hideIgnored ? raw.filter((f) => !f.ignored) : raw;
+  }
+
   selectFile(filePath, cx) {
+    const target = this.repo?.files?.find((f) => f.path === filePath);
+    if (target?.ignored && this.hideIgnored) {
+      this.hideIgnored = false;
+      saveHideIgnored(false);
+      syncBadge(this.review, this.visibleBaseFiles().length);
+    }
     if (this.selectedFile === filePath && this.tab === "files") return;
     this.selectedFile = filePath;
     this.tab = "files";
@@ -539,7 +553,7 @@ export default class PartialGithubPR extends View {
   }
 
   ensureSelectedInFiltered(cx) {
-    const files = this.repo?.files ?? [];
+    const files = this.visibleBaseFiles();
     const filtered = filterFiles(files, this.extFilter, this.filterQuery);
     if (!filtered.length) {
       this.selectedFile = null;
@@ -576,10 +590,22 @@ export default class PartialGithubPR extends View {
     cx.notify();
   }
 
+  toggleHideIgnored(cx) {
+    this.hideIgnored = !this.hideIgnored;
+    saveHideIgnored(this.hideIgnored);
+    const baseFiles = this.visibleBaseFiles();
+    if (this.extFilter && !baseFiles.some((f) => fileExt(f.path) === this.extFilter)) {
+      this.extFilter = null;
+    }
+    syncBadge(this.review, baseFiles.length);
+    this.ensureSelectedInFiltered(cx);
+    cx.notify();
+  }
+
   persistReview() {
     if (!this.repoKey) return;
     saveReview(this.repoKey, this.review);
-    syncBadge(this.review, this.repo?.files?.length ?? 0);
+    syncBadge(this.review, this.visibleBaseFiles().length);
   }
 
   toggleViewed(filePath, cx) {
@@ -756,13 +782,16 @@ export default class PartialGithubPR extends View {
       return;
     }
 
-    const allFiles = this.repo.files ?? [];
+    const rawFiles = this.repo.files ?? [];
+    const allFiles = this.visibleBaseFiles();
     const targetFiles = filterFiles(allFiles, this.extFilter, this.filterQuery);
     const isFiltered = Boolean(this.extFilter || this.filterQuery.trim());
 
     if (!targetFiles.length) {
       this.notice = isFiltered
         ? "No files match the active filter to review."
+        : this.hideIgnored && rawFiles.some((f) => f.ignored)
+        ? "All changed files are hidden by .gitignore. Turn off 'Hide ignored' to review them."
         : "No changed files to review on this branch.";
       this.noticeLevel = "warning";
       cx.notify();
@@ -1031,7 +1060,7 @@ export default class PartialGithubPR extends View {
 
   renderHeader(t, stop) {
     const repo = this.repo;
-    const files = repo?.files ?? [];
+    const files = this.visibleBaseFiles();
     const filteredFiles = filterFiles(files, this.extFilter, this.filterQuery);
     const isFiltered = Boolean(this.extFilter || this.filterQuery.trim());
     const totalAdd = files.reduce((n, f) => n + (f.add || 0), 0);
@@ -1809,7 +1838,8 @@ export default class PartialGithubPR extends View {
   }
 
   renderTabs(t, stop) {
-    const filesCount = this.repo?.files?.length ?? 0;
+    const rawFilesCount = this.repo?.files?.length ?? 0;
+    const filesCount = this.visibleBaseFiles().length;
     const timelineCount = this.review.reviews.length + this.review.comments.length;
     const pendingCount = this.review.comments.filter((c) => c.status === "pending").length;
 
@@ -1875,7 +1905,7 @@ export default class PartialGithubPR extends View {
       .child(tabItem("conversation", "Conversation", "mods/partial-github-pr/comment.svg", timelineCount))
       .child(tabItem("files", "Files changed", "mods/partial-github-pr/file.svg", filesCount, pendingCount))
       .child(div().flex_1())
-      .when(this.tab === "files" && filesCount > 0, (el) =>
+      .when(this.tab === "files" && rawFilesCount > 0, (el) =>
         el.child(
           h_flex()
             .id("pr-toggle-files")
@@ -2050,7 +2080,7 @@ export default class PartialGithubPR extends View {
 
   renderConversationTab(t) {
     const repo = this.repo;
-    const files = repo?.files ?? [];
+    const files = this.visibleBaseFiles();
     const commits = repo?.commits ?? [];
     const comments = this.review.comments;
     const reviews = this.review.reviews;
@@ -2272,11 +2302,13 @@ export default class PartialGithubPR extends View {
 
   renderFilesTab(t, stop) {
     const repo = this.repo;
-    const allFiles = repo?.files ?? [];
+    const rawFiles = repo?.files ?? [];
+    const ignoredCount = rawFiles.filter((f) => f.ignored).length;
+    const allFiles = this.visibleBaseFiles();
     const monoFont = settings().font_family ?? "JetBrains Mono";
     const codeSize = Math.max(11, Math.min(13, (settings().font_size ?? 13) - 1));
 
-    if (!allFiles.length) {
+    if (!rawFiles.length) {
       return div()
         .flex_1()
         .p(16)
@@ -2294,6 +2326,14 @@ export default class PartialGithubPR extends View {
     const chips = extensionChips(allFiles);
     const files = filterFiles(allFiles, this.extFilter, this.filterQuery);
     const isFiltered = Boolean(this.extFilter || this.filterQuery.trim());
+    const allHiddenByIgnore = rawFiles.length > 0 && allFiles.length === 0 && this.hideIgnored;
+    const hideIgnoredTooltip = this.hideIgnored
+      ? ignoredCount > 0
+        ? `Hiding ${ignoredCount} gitignored file${ignoredCount === 1 ? "" : "s"} — click to show`
+        : "Hiding files matched by .gitignore (none in this diff) — click to show"
+      : ignoredCount > 0
+      ? `Showing ${ignoredCount} gitignored file${ignoredCount === 1 ? "" : "s"} — click to hide`
+      : "Showing files matched by .gitignore — click to hide";
     const currentFile = files.find((f) => f.path === this.selectedFile) ?? null;
     const fileComments = (path) => this.review.comments.filter((c) => c.file === path);
     const activeFileComments = currentFile ? fileComments(currentFile.path) : [];
@@ -2378,6 +2418,52 @@ export default class PartialGithubPR extends View {
                             cx.notify();
                           })
                           .child(svg("mods/partial-github-pr/x.svg").size(10))
+                      )
+                    )
+                )
+                .child(
+                  h_flex()
+                    .id("pr-toggle-hide-ignored")
+                    .h(26)
+                    .px(7)
+                    .gap(4)
+                    .flex_none()
+                    .items_center()
+                    .rounded(6)
+                    .border_1()
+                    .border_color(this.hideIgnored ? alpha(t.accent, "66") : t.border)
+                    .bg(this.hideIgnored ? alpha(t.accent, "1c") : t.raised)
+                    .text_size(10.5)
+                    .when(this.hideIgnored, (btn) =>
+                      btn
+                        .font_semibold()
+                        .text_color(t.foreground)
+                        .hover((s) => s.bg(alpha(t.accent, "2a")))
+                    )
+                    .when(!this.hideIgnored, (btn) =>
+                      btn.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+                    )
+                    .cursor_pointer()
+                    .tooltip(hideIgnoredTooltip)
+                    .on_mouse_down("left", stop)
+                    .on_click((_e, cx) => this.toggleHideIgnored(cx))
+                    .when(this.hideIgnored, (btn) =>
+                      btn.child(svg("mods/partial-github-pr/check.svg").size(10).text_color(t.accent))
+                    )
+                    .child("Hide ignored")
+                    .when(ignoredCount > 0, (btn) =>
+                      btn.child(
+                        div()
+                          .h(15)
+                          .px(4)
+                          .rounded(7)
+                          .flex()
+                          .items_center()
+                          .bg(this.hideIgnored ? alpha(t.accent, "28") : t.background)
+                          .text_size(9.5)
+                          .font_semibold()
+                          .text_color(this.hideIgnored ? t.accent : t.dim)
+                          .child(String(ignoredCount))
                       )
                     )
                 )
@@ -2473,11 +2559,20 @@ export default class PartialGithubPR extends View {
                       .px(8)
                       .gap(8)
                       .items_center()
-                      .child(div().text_size(11.5).text_color(t.dim).child("No files match the current filter."))
+                      .child(
+                        div()
+                          .text_size(11.5)
+                          .text_color(t.dim)
+                          .child(
+                            allHiddenByIgnore
+                              ? `All ${ignoredCount} changed file${ignoredCount === 1 ? "" : "s"} match .gitignore.`
+                              : "No files match the current filter."
+                          )
+                      )
                       .child(div().flex_1())
                       .child(
                         h_flex()
-                          .id("pr-clear-filters-btn")
+                          .id(allHiddenByIgnore ? "pr-show-ignored-btn" : "pr-clear-filters-btn")
                           .h(22)
                           .px(8)
                           .items_center()
@@ -2489,8 +2584,10 @@ export default class PartialGithubPR extends View {
                           .text_color(t.foreground)
                           .hover((s) => s.bg(t.hover))
                           .cursor_pointer()
-                          .on_click((_e, cx) => this.clearFileFilters(cx))
-                          .child("Clear filter")
+                          .on_click((_e, cx) =>
+                            allHiddenByIgnore ? this.toggleHideIgnored(cx) : this.clearFileFilters(cx)
+                          )
+                          .child(allHiddenByIgnore ? "Show ignored" : "Clear filter")
                       )
                   )
                 )
@@ -2538,6 +2635,24 @@ export default class PartialGithubPR extends View {
                               .text_color(viewed ? t.dim : t.foreground)
                               .child(name)
                           )
+                      )
+                      .when(Boolean(f.ignored), (row) =>
+                        row.child(
+                          div()
+                            .h(15)
+                            .px(4)
+                            .flex_none()
+                            .rounded(4)
+                            .flex()
+                            .items_center()
+                            .bg(t.raised)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_size(9)
+                            .text_color(t.dim)
+                            .tooltip("Matches .gitignore rules")
+                            .child("ignored")
+                        )
                       )
                       .when(count > 0, (row) =>
                         row.child(
