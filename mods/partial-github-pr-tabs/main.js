@@ -318,7 +318,12 @@ export default class Tabs extends View {
         .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
         .on_click((_e, cx) => this.choosePanel(space, on ? null : id, cx)).child(svg(icon).size(14)).when(panelLabels, el => el.child(labelText));
     };
-    const prDotColor = prBadge?.status === "approved" ? t.ansi2 : prBadge?.status === "changes_requested" ? t.ansi1 : null;
+    const prDotColor =
+      prBadge?.status === "pr_created" || prBadge?.status === "approved"
+        ? t.ansi2
+        : prBadge?.status === "submitted" || prBadge?.status === "changes_requested"
+        ? t.blocked
+        : null;
     const prPending = Number(prBadge?.pending) || 0;
     const prButton = h_flex().id("panel-pr").h(28).px(9).gap(6).flex_none().items_center().rounded(7).cursor_pointer()
       .accessibility_label("Toggle PR review panel").when(!panelLabels, el => el.tooltip("PR review"))

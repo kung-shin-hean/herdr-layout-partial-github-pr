@@ -4,19 +4,19 @@
   "title": "Partial GitHub PR",
   "preview": "mods/partial-github-pr/preview.svg",
   "options": {
-    "approve_action": {
+    "create_pr_action": {
       "kind": "choice",
-      "label": "Approve action",
-      "description": "What clicking Approve sends to the target agent.",
-      "default": "commit_push",
+      "label": "Create PR action",
+      "description": "What clicking Create PR sends to the target agent.",
+      "default": "create_pr",
       "choices": [
+        {
+          "value": "create_pr",
+          "label": "Create PR (agent)"
+        },
         {
           "value": "commit_push",
           "label": "Commit & push"
-        },
-        {
-          "value": "notify_agent",
-          "label": "Notify agent"
         },
         {
           "value": "local_only",

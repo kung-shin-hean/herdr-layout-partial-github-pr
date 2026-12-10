@@ -611,18 +611,15 @@ export default class PartialGithubPR extends View {
     const summary = this.reviewInput.value().trim();
     const pending = this.review.comments.filter((c) => c.status === "pending");
 
-    if ((verdict === "comment" || verdict === "request_changes") && !summary && pending.length === 0) {
-      this.notice =
-        verdict === "request_changes"
-          ? "Add a review note or click any diff line to comment before requesting changes."
-          : "Write a comment or add an inline diff comment first.";
+    if (verdict === "submit" && !summary && pending.length === 0) {
+      this.notice = "Add a review note or click any diff line to comment before submitting.";
       this.noticeLevel = "warning";
       cx.notify();
       return;
     }
 
-    const approveAction = layoutOptions().approve_action || "commit_push";
-    const shouldSendToAgent = !(verdict === "approve" && approveAction === "local_only");
+    const createPrAction = layoutOptions().create_pr_action || "create_pr";
+    const shouldSendToAgent = !(verdict === "create_pr" && createPrAction === "local_only");
     const { target } = resolveTarget(this.selectedTarget);
 
     if (shouldSendToAgent && !target) {
@@ -637,12 +634,7 @@ export default class PartialGithubPR extends View {
     const prompt = buildReviewPrompt({ verdict, repo: this.repo, summary, comments: pending });
 
     const finalize = (sentTo) => {
-      const nextStatus =
-        verdict === "approve"
-          ? "approved"
-          : verdict === "request_changes"
-          ? "changes_requested"
-          : this.review.status;
+      const nextStatus = verdict === "create_pr" ? "pr_created" : "submitted";
       const pendingIds = new Set(pending.map((c) => c.id));
       const updatedComments = this.review.comments.map((c) =>
         pendingIds.has(c.id) ? { ...c, status: "sent" } : c
@@ -668,21 +660,16 @@ export default class PartialGithubPR extends View {
       this.reactionNote = null;
       this.persistReview();
 
-      const label =
-        verdict === "approve"
-          ? "PR Approved"
-          : verdict === "request_changes"
-          ? "Changes Requested"
-          : "Review Comment Sent";
+      const label = verdict === "create_pr" ? "Create PR requested" : "Review submitted";
       const body = sentTo
         ? `Sent to ${sentTo.name} (${sentTo.address})${pending.length ? ` with ${pending.length} inline comment${pending.length === 1 ? "" : "s"}` : ""}.`
         : "Recorded locally.";
       this.notice = `${label} · ${body}`;
-      this.noticeLevel = verdict === "request_changes" ? "warning" : "success";
+      this.noticeLevel = verdict === "create_pr" ? "success" : "info";
       notify({
         title: label,
         body,
-        level: verdict === "request_changes" ? "warning" : "success",
+        level: verdict === "create_pr" ? "success" : "info",
       });
     };
 
@@ -718,7 +705,7 @@ export default class PartialGithubPR extends View {
 
   renderStatusPill(t) {
     const status = this.review?.status || "open";
-    if (status === "approved") {
+    if (status === "pr_created" || status === "approved") {
       return h_flex()
         .h(20)
         .px(7)
@@ -733,9 +720,9 @@ export default class PartialGithubPR extends View {
         .font_semibold()
         .text_color(t.ansi2)
         .child(svg("mods/partial-github-pr/check.svg").size(11))
-        .child("Approved");
+        .child("PR requested");
     }
-    if (status === "changes_requested") {
+    if (status === "submitted" || status === "changes_requested") {
       return h_flex()
         .h(20)
         .px(7)
@@ -743,14 +730,14 @@ export default class PartialGithubPR extends View {
         .flex_none()
         .items_center()
         .rounded(10)
-        .bg(alpha(t.ansi1, "22"))
+        .bg(alpha(t.blocked, "22"))
         .border_1()
-        .border_color(alpha(t.ansi1, "55"))
+        .border_color(alpha(t.blocked, "55"))
         .text_size(11)
         .font_semibold()
-        .text_color(t.ansi1)
-        .child(svg("mods/partial-github-pr/changes.svg").size(11))
-        .child("Changes requested");
+        .text_color(t.blocked)
+        .child(svg("mods/partial-github-pr/comment.svg").size(11))
+        .child("Feedback sent");
     }
     return h_flex()
       .h(20)
@@ -1449,15 +1436,14 @@ export default class PartialGithubPR extends View {
                     .p(12)
                     .text_size(11.5)
                     .text_color(t.dim)
-                    .child("No reviews submitted yet. Open Files changed, click any diff line to comment, or submit an approval/change request below.")
+                    .child("No reviews submitted yet. Open Files changed, click any diff line to comment, then Submit feedback or Create PR below.")
                 )
               )
               .children(
                 reviews.map((rev) => {
-                  const isApprove = rev.verdict === "approve";
-                  const isReject = rev.verdict === "request_changes";
-                  const badgeColor = isApprove ? t.ansi2 : isReject ? t.ansi1 : t.accent;
-                  const badgeLabel = isApprove ? "Approved" : isReject ? "Requested changes" : "Commented";
+                  const isCreatePr = rev.verdict === "create_pr" || rev.verdict === "approve";
+                  const badgeColor = isCreatePr ? t.ansi2 : t.accent;
+                  const badgeLabel = isCreatePr ? "Create PR" : "Submitted";
                   return v_flex()
                     .rounded(8)
                     .border_1()
@@ -2132,13 +2118,13 @@ export default class PartialGithubPR extends View {
 
   renderFooter(t, target, stop) {
     const pendingCount = this.review.comments.filter((c) => c.status === "pending").length;
-    const approveAction = layoutOptions().approve_action || "commit_push";
-    const approveHint =
-      approveAction === "commit_push"
-        ? "Approves & asks agent to commit and push"
-        : approveAction === "notify_agent"
-        ? "Approves & notifies agent"
-        : "Marks PR approved locally";
+    const createPrAction = layoutOptions().create_pr_action || "create_pr";
+    const createPrHint =
+      createPrAction === "create_pr"
+        ? "Asks agent to commit, push, and create a PR"
+        : createPrAction === "commit_push"
+        ? "Asks agent to commit and push"
+        : "Marks ready for PR locally";
     const noticeColor =
       this.noticeLevel === "error"
         ? t.ansi1
@@ -2213,7 +2199,7 @@ export default class PartialGithubPR extends View {
                   .size(11)
                   .text_color(t.muted)
               )
-              .child("Submit review")
+              .child("Review")
           )
           .child(div().flex_1())
           .child(
@@ -2247,16 +2233,17 @@ export default class PartialGithubPR extends View {
             )
         )
       )
-      // Action buttons: Comment | Request changes | Approve
+      // Action buttons: Submit | Create PR
       .child(
         h_flex()
-          .gap(6)
+          .gap(8)
           .items_center()
+          .justify_end()
           .child(
             h_flex()
-              .id("pr-btn-comment")
+              .id("pr-btn-submit")
               .h(30)
-              .px(10)
+              .px(12)
               .gap(5)
               .items_center()
               .justify_center()
@@ -2265,45 +2252,27 @@ export default class PartialGithubPR extends View {
               .border_color(t.input)
               .bg(t.raised)
               .text_size(11.5)
-              .font_medium()
+              .font_semibold()
               .text_color(t.foreground)
               .hover((s) => s.bg(t.hover))
               .cursor_pointer()
-              .tooltip("Send review comments without approving or rejecting")
+              .tooltip("Send review summary and inline comments to the agent")
               .on_mouse_down("left", stop)
-              .on_click((_e, cx) => this.submitReview("comment", cx))
+              .on_click((_e, cx) => this.submitReview("submit", cx))
               .child(svg("mods/partial-github-pr/comment.svg").size(12).text_color(t.muted))
-              .child("Comment")
-          )
-          .child(div().flex_1())
-          .child(
-            h_flex()
-              .id("pr-btn-reject")
-              .h(30)
-              .px(10)
-              .gap(5)
-              .items_center()
-              .justify_center()
-              .rounded(7)
-              .border_1()
-              .border_color(alpha(t.ansi1, "66"))
-              .bg(alpha(t.ansi1, "1e"))
-              .text_size(11.5)
-              .font_semibold()
-              .text_color(t.ansi1)
-              .hover((s) => s.bg(alpha(t.ansi1, "30")))
-              .cursor_pointer()
-              .tooltip("Request changes & send inline feedback to the agent")
-              .on_mouse_down("left", stop)
-              .on_click((_e, cx) => this.submitReview("request_changes", cx))
-              .child(svg("mods/partial-github-pr/changes.svg").size(12))
-              .child(this.sending ? "Sending…" : "Request changes")
+              .child(
+                this.sending
+                  ? "Sending…"
+                  : pendingCount > 0
+                  ? `Submit (${pendingCount})`
+                  : "Submit"
+              )
           )
           .child(
             h_flex()
-              .id("pr-btn-approve")
+              .id("pr-btn-create-pr")
               .h(30)
-              .px(11)
+              .px(12)
               .gap(5)
               .items_center()
               .justify_center()
@@ -2314,11 +2283,11 @@ export default class PartialGithubPR extends View {
               .text_color(inkOn(t.ansi2))
               .hover((s) => s.opacity(0.9))
               .cursor_pointer()
-              .tooltip(approveHint)
+              .tooltip(createPrHint)
               .on_mouse_down("left", stop)
-              .on_click((_e, cx) => this.submitReview("approve", cx))
-              .child(svg("mods/partial-github-pr/check.svg").size(12))
-              .child("Approve")
+              .on_click((_e, cx) => this.submitReview("create_pr", cx))
+              .child(svg("mods/partial-github-pr/pr.svg").size(12))
+              .child("Create PR")
           )
       );
   }

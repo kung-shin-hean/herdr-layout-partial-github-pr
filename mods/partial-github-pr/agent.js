@@ -75,15 +75,13 @@ export function resolveTarget(selectedAddress) {
 export function buildReviewPrompt({ verdict, repo, summary, comments }) {
   const branch = repo?.branch || "current branch";
   const base = repo?.effectiveMode === "worktree" ? "HEAD (working tree)" : repo?.base || "main";
-  const approveMode = layoutOptions().approve_action || "commit_push";
+  const createPrMode = layoutOptions().create_pr_action || "create_pr";
 
   const lines = [];
-  if (verdict === "approve") {
-    lines.push(`[PR Review: APPROVED] Branch \`${branch}\` (against \`${base}\`)`);
-  } else if (verdict === "request_changes") {
-    lines.push(`[PR Review: CHANGES REQUESTED] Branch \`${branch}\` (against \`${base}\`)`);
+  if (verdict === "create_pr") {
+    lines.push(`[PR Review: CREATE PR] Branch \`${branch}\` (against \`${base}\`)`);
   } else {
-    lines.push(`[PR Review: COMMENT] Branch \`${branch}\` (against \`${base}\`)`);
+    lines.push(`[PR Review: FEEDBACK] Branch \`${branch}\` (against \`${base}\`)`);
   }
 
   if (summary && summary.trim()) {
@@ -104,16 +102,14 @@ export function buildReviewPrompt({ verdict, repo, summary, comments }) {
   }
 
   lines.push("");
-  if (verdict === "request_changes") {
-    lines.push("Please address these review comments and let me know once the diff is ready for re-review.");
-  } else if (verdict === "approve") {
-    if (approveMode === "commit_push") {
-      lines.push("Looks good! Approved — please commit any remaining changes and push this branch.");
+  if (verdict === "create_pr") {
+    if (createPrMode === "commit_push") {
+      lines.push("Looks good! Please commit any remaining changes and push this branch.");
     } else {
-      lines.push("Looks good! Approved and ready to wrap up or merge.");
+      lines.push("Looks good! Please commit any remaining changes, push this branch, and create a pull request.");
     }
   } else {
-    lines.push("Please review these comments and reply or update the code as needed.");
+    lines.push("Please address these review comments and let me know once the diff is ready for re-review.");
   }
 
   return lines.join("\n");
