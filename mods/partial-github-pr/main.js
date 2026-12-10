@@ -1,5 +1,5 @@
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, TextareaState, Textarea, Scrollbar } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, Scrollbar } from "gpui-base";
 import {
   spaces,
   panes,
@@ -16,6 +16,7 @@ import {
   nextCommand,
 } from "herdr";
 import { loadRepoPR, loadFileDiff } from "./git.js";
+import { detectLanguage, tokenColor } from "./highlight.js";
 import { reviewKey, emptyReview, loadReview, saveReview, syncBadge, formatTimeAgo } from "./state.js";
 import { resolveTarget, buildReviewPrompt, dispatchReviewToAgent } from "./agent.js";
 
@@ -56,6 +57,75 @@ const locationKey = () => JSON.stringify(activeLocation());
 
 const INITIAL_DIFF_LIMIT = 350;
 
+const CODE_EXT_PRIORITY = [".cs", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".py", ".shader", ".hlsl", ".cpp", ".h"];
+
+function fileExt(filePath) {
+  const base = (filePath || "").split("/").pop() || "";
+  const dot = base.lastIndexOf(".");
+  return dot > 0 ? base.slice(dot).toLowerCase() : "";
+}
+
+function extensionChips(files) {
+  const counts = new Map();
+  for (const f of files) {
+    const ext = fileExt(f.path);
+    if (!ext) continue;
+    counts.set(ext, (counts.get(ext) ?? 0) + 1);
+  }
+  return Array.from(counts.entries())
+    .map(([ext, count]) => ({ ext, count }))
+    .sort((a, b) => {
+      const pa = CODE_EXT_PRIORITY.indexOf(a.ext);
+      const pb = CODE_EXT_PRIORITY.indexOf(b.ext);
+      if (pa !== -1 && pb !== -1) return pa - pb;
+      if (pa !== -1) return -1;
+      if (pb !== -1) return 1;
+      if (b.count !== a.count) return b.count - a.count;
+      return a.ext.localeCompare(b.ext);
+    })
+    .slice(0, 7);
+}
+
+function filterFiles(files, extFilter, query) {
+  const q = (query || "").trim().toLowerCase();
+  const terms = q
+    ? q
+        .split(/[\s,]+/)
+        .map((t) => t.replace(/\*/g, "").trim())
+        .filter(Boolean)
+    : [];
+  const matchesTerm = (lower, term) =>
+    term.startsWith(".") ? lower.endsWith(term) : lower.includes(term);
+  return files.filter((f) => {
+    const lower = f.path.toLowerCase();
+    if (extFilter && fileExt(f.path) !== extFilter) return false;
+    for (const term of terms) {
+      if (term.startsWith("!")) {
+        const needle = term.slice(1);
+        if (needle && matchesTerm(lower, needle)) return false;
+      } else if (!matchesTerm(lower, term)) {
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
+function langLabel(lang) {
+  switch (lang) {
+    case "csharp": return "C#";
+    case "js": return "JS/TS";
+    case "rust": return "Rust";
+    case "python": return "Python";
+    case "go": return "Go";
+    case "c": return "C/HLSL";
+    case "json": return "JSON";
+    case "yaml": return "YAML";
+    case "shell": return "Shell";
+    default: return null;
+  }
+}
+
 export default class PartialGithubPR extends View {
   init(_props, cx) {
     this.handle = cx.focus_handle();
@@ -81,9 +151,29 @@ export default class PartialGithubPR extends View {
     this.draftLine = null; // { file, rowId, line, oldLine, kind, code }
     this.reviewTyping = false;
     this.inlineTyping = false;
+    this.filterTyping = false;
+    this.filterQuery = "";
+    this.extFilter = null;
     this.lastTargetAddress = null;
     this.lastTargetStatus = null;
     this.reactionNote = null;
+
+    this.filterInput = InputState.new({
+      placeholder: "Filter files (.cs, name, !meta)…",
+    });
+    this.filterInput.on("change", (_e, cx) => {
+      this.filterQuery = this.filterInput.value();
+      this.ensureSelectedInFiltered(cx);
+      cx.notify();
+    });
+    this.filterInput.on("focus", (_e, cx) => {
+      this.filterTyping = true;
+      cx.notify();
+    });
+    this.filterInput.on("blur", (_e, cx) => {
+      this.filterTyping = false;
+      cx.notify();
+    });
 
     this.reviewInput = TextareaState.new({
       placeholder: "Leave a review comment for the agent…",
@@ -289,13 +379,17 @@ export default class PartialGithubPR extends View {
         syncBadge(this.review, this.repo.files.length);
 
         const files = this.repo.files;
-        if (this.selectedFile && !files.some((f) => f.path === this.selectedFile)) {
+        if (this.extFilter && !files.some((f) => fileExt(f.path) === this.extFilter)) {
+          this.extFilter = null;
+        }
+        const visibleFiles = filterFiles(files, this.extFilter, this.filterQuery);
+        if (this.selectedFile && !visibleFiles.some((f) => f.path === this.selectedFile)) {
           this.selectedFile = null;
           this.diffRows = [];
           this.draftLine = null;
         }
-        if (!this.selectedFile && files.length > 0) {
-          this.selectedFile = files[0].path;
+        if (!this.selectedFile && visibleFiles.length > 0) {
+          this.selectedFile = visibleFiles[0].path;
         }
         if (this.selectedFile) {
           await this.loadSelectedDiff(context, cx);
@@ -353,6 +447,44 @@ export default class PartialGithubPR extends View {
         cx.notify();
       });
     }
+    cx.notify();
+  }
+
+  ensureSelectedInFiltered(cx) {
+    const files = this.repo?.files ?? [];
+    const filtered = filterFiles(files, this.extFilter, this.filterQuery);
+    if (!filtered.length) {
+      this.selectedFile = null;
+      this.diffRows = [];
+      this.draftLine = null;
+      return;
+    }
+    if (!this.selectedFile || !filtered.some((f) => f.path === this.selectedFile)) {
+      this.selectedFile = filtered[0].path;
+      this.diffLimit = INITIAL_DIFF_LIMIT;
+      this.draftLine = null;
+      this.diffRows = [];
+      const context = this.context;
+      if (context) {
+        cx.spawn(async (cx) => {
+          await this.loadSelectedDiff(context, cx);
+          cx.notify();
+        });
+      }
+    }
+  }
+
+  setExtFilter(ext, cx) {
+    this.extFilter = this.extFilter === ext ? null : ext;
+    this.ensureSelectedInFiltered(cx);
+    cx.notify();
+  }
+
+  clearFileFilters(cx) {
+    this.extFilter = null;
+    this.filterQuery = "";
+    this.filterInput.set_value("");
+    this.ensureSelectedInFiltered(cx);
     cx.notify();
   }
 
@@ -1379,12 +1511,11 @@ export default class PartialGithubPR extends View {
 
   renderFilesTab(t, stop) {
     const repo = this.repo;
-    const files = repo?.files ?? [];
+    const allFiles = repo?.files ?? [];
     const monoFont = settings().font_family ?? "JetBrains Mono";
     const codeSize = Math.max(11, Math.min(13, (settings().font_size ?? 13) - 1));
-    const currentFile = files.find((f) => f.path === this.selectedFile) ?? null;
 
-    if (!files.length) {
+    if (!allFiles.length) {
       return div()
         .flex_1()
         .p(16)
@@ -1399,21 +1530,155 @@ export default class PartialGithubPR extends View {
         );
     }
 
+    const chips = extensionChips(allFiles);
+    const files = filterFiles(allFiles, this.extFilter, this.filterQuery);
+    const isFiltered = Boolean(this.extFilter || this.filterQuery.trim());
+    const currentFile = files.find((f) => f.path === this.selectedFile) ?? null;
     const fileComments = (path) => this.review.comments.filter((c) => c.file === path);
     const activeFileComments = currentFile ? fileComments(currentFile.path) : [];
     const visibleRows = this.diffRows.slice(0, this.diffLimit);
     const hasMore = this.diffRows.length > this.diffLimit;
     const isViewed = Boolean(currentFile && this.review.viewedFiles?.[currentFile.path]);
+    const currentLang = currentFile ? langLabel(detectLanguage(currentFile.path)) : null;
 
     return v_flex()
       .flex_1()
       .min_h(0)
+      // File filter bar (search input + quick extension chips)
+      .when(!this.filesCollapsed, (el) =>
+        el.child(
+          v_flex()
+            .flex_none()
+            .px(8)
+            .py(6)
+            .gap(5)
+            .bg(t.surface)
+            .border_b(1)
+            .border_color(t.border)
+            .child(
+              h_flex()
+                .gap(6)
+                .items_center()
+                .child(
+                  h_flex()
+                    .id("pr-file-filter-box")
+                    .flex_1()
+                    .min_w(0)
+                    .h(26)
+                    .px(8)
+                    .gap(4)
+                    .items_center()
+                    .rounded(6)
+                    .border_1()
+                    .border_color(this.filterTyping ? t.accent : t.input)
+                    .bg(t.background)
+                    .on_mouse_down("left", stop)
+                    .child(
+                      Input.new(this.filterInput)
+                        .flex_1()
+                        .min_w(0)
+                        .h_full()
+                        .text_size(11.5)
+                        .text_color(t.foreground)
+                    )
+                    .when(Boolean(this.filterQuery), (box) =>
+                      box.child(
+                        div()
+                          .id("pr-filter-clear-query")
+                          .size(16)
+                          .flex_none()
+                          .flex()
+                          .items_center()
+                          .justify_center()
+                          .rounded(4)
+                          .text_color(t.dim)
+                          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                          .cursor_pointer()
+                          .tooltip("Clear search")
+                          .on_click((_e, cx) => {
+                            this.filterQuery = "";
+                            this.filterInput.set_value("");
+                            this.ensureSelectedInFiltered(cx);
+                            cx.notify();
+                          })
+                          .child(svg("mods/partial-github-pr/x.svg").size(10))
+                      )
+                    )
+                )
+                .when(isFiltered, (row) =>
+                  row.child(
+                    div()
+                      .flex_none()
+                      .text_size(10.5)
+                      .text_color(t.accent)
+                      .font_medium()
+                      .child(`${files.length}/${allFiles.length}`)
+                  )
+                )
+            )
+            .when(chips.length > 1, (bar) =>
+              bar.child(
+                h_flex()
+                  .gap(4)
+                  .flex_wrap()
+                  .items_center()
+                  .child(
+                    h_flex()
+                      .id("pr-ext-all")
+                      .h(20)
+                      .px(7)
+                      .gap(4)
+                      .items_center()
+                      .rounded(10)
+                      .border_1()
+                      .border_color(!this.extFilter ? t.accent : t.border)
+                      .bg(!this.extFilter ? alpha(t.accent, "20") : t.raised)
+                      .text_size(10.5)
+                      .when(!this.extFilter, (c) => c.font_semibold().text_color(t.foreground))
+                      .when(Boolean(this.extFilter), (c) => c.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+                      .cursor_pointer()
+                      .on_mouse_down("left", stop)
+                      .on_click((_e, cx) => {
+                        this.extFilter = null;
+                        this.ensureSelectedInFiltered(cx);
+                        cx.notify();
+                      })
+                      .child("All")
+                      .child(div().text_size(9.5).text_color(t.dim).child(String(allFiles.length)))
+                  )
+                  .children(
+                    chips.map(({ ext, count }) => {
+                      const active = this.extFilter === ext;
+                      return h_flex()
+                        .id(`pr-ext-${ext}`)
+                        .h(20)
+                        .px(7)
+                        .gap(4)
+                        .items_center()
+                        .rounded(10)
+                        .border_1()
+                        .border_color(active ? t.accent : t.border)
+                        .bg(active ? alpha(t.accent, "22") : t.raised)
+                        .text_size(10.5)
+                        .when(active, (c) => c.font_semibold().text_color(t.foreground))
+                        .when(!active, (c) => c.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+                        .cursor_pointer()
+                        .on_mouse_down("left", stop)
+                        .on_click((_e, cx) => this.setExtFilter(ext, cx))
+                        .child(ext)
+                        .child(div().text_size(9.5).text_color(active ? t.accent : t.dim).child(String(count)));
+                    })
+                  )
+              )
+            )
+        )
+      )
       // File list (collapsible)
       .when(!this.filesCollapsed, (el) =>
         el.child(
           div()
             .flex_none()
-            .h(Math.min(148, files.length * 27 + 12))
+            .h(files.length ? Math.min(148, files.length * 27 + 12) : 44)
             .relative()
             .border_b(1)
             .border_color(t.border)
@@ -1425,6 +1690,34 @@ export default class PartialGithubPR extends View {
                 .overflow_y_scroll()
                 .p(5)
                 .gap(1)
+                .when(!files.length, (list) =>
+                  list.child(
+                    h_flex()
+                      .h(32)
+                      .px(8)
+                      .gap(8)
+                      .items_center()
+                      .child(div().text_size(11.5).text_color(t.dim).child("No files match the current filter."))
+                      .child(div().flex_1())
+                      .child(
+                        h_flex()
+                          .id("pr-clear-filters-btn")
+                          .h(22)
+                          .px(8)
+                          .items_center()
+                          .rounded(5)
+                          .bg(t.raised)
+                          .border_1()
+                          .border_color(t.border)
+                          .text_size(11)
+                          .text_color(t.foreground)
+                          .hover((s) => s.bg(t.hover))
+                          .cursor_pointer()
+                          .on_click((_e, cx) => this.clearFileFilters(cx))
+                          .child("Clear filter")
+                      )
+                  )
+                )
                 .children(
                   files.map((f) => {
                     const parts = f.path.split("/");
@@ -1539,6 +1832,24 @@ export default class PartialGithubPR extends View {
                 .text_color(t.foreground)
                 .child(currentFile.path)
             )
+            .when(Boolean(currentLang), (bar) =>
+              bar.child(
+                div()
+                  .h(17)
+                  .px(5)
+                  .flex_none()
+                  .flex()
+                  .items_center()
+                  .rounded(4)
+                  .bg(t.background)
+                  .border_1()
+                  .border_color(t.border)
+                  .text_size(9.5)
+                  .font_medium()
+                  .text_color(t.muted)
+                  .child(currentLang)
+              )
+            )
             .child(div().flex_none().text_size(10.5).text_color(t.dim).child("Click line to comment"))
             .child(
               h_flex()
@@ -1618,6 +1929,7 @@ export default class PartialGithubPR extends View {
                       : null;
                   const signColor =
                     row.kind === "+" ? t.ansi2 : row.kind === "-" ? t.ansi1 : t.dim;
+                  const tokens = row.tokens && row.tokens.length ? row.tokens : [{ kind: "plain", text: row.text || " " }];
 
                   const codeLine = h_flex()
                     .id(`diff-row-${row.id}`)
@@ -1666,15 +1978,22 @@ export default class PartialGithubPR extends View {
                         .text_color(signColor)
                         .child(row.kind === "+" || row.kind === "-" ? row.kind : " ")
                     )
-                    // Code content
+                    // Syntax-highlighted code content
                     .child(
-                      div()
+                      h_flex()
                         .flex_1()
                         .min_w(0)
-                        .truncate()
-                        .text_color(t.foreground)
+                        .overflow_hidden()
+                        .items_center()
                         .when(row.text.length > 64, (el) => el.tooltip(row.text))
-                        .child(row.text || " ")
+                        .children(
+                          tokens.map((tok) =>
+                            div()
+                              .flex_none()
+                              .text_color(tokenColor(tok.kind, t))
+                              .child(tok.text)
+                          )
+                        )
                     );
 
                   if (!isDraftOpen && lineComments.length === 0) return codeLine;
@@ -2030,6 +2349,10 @@ export default class PartialGithubPR extends View {
         if (e.key === "escape") {
           if (this.draftLine) {
             this.cancelDraft(cx);
+            cx.stop_propagation();
+          } else if (this.filterTyping) {
+            this.filterInput.blur();
+            this.handle.focus();
             cx.stop_propagation();
           } else if (this.reviewTyping) {
             this.reviewInput.blur();

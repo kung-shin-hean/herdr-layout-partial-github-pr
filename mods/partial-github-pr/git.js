@@ -1,4 +1,5 @@
 import { exec, readTextFile } from "herdr";
+import { detectLanguage, tokenizeLine } from "./highlight.js";
 
 // Never write under .git during reads so watchFolder doesn't self-trigger.
 const READ = [
@@ -214,7 +215,7 @@ export async function loadRepoPR(cwd, on, { baseOverride, modeOverride } = {}) {
   };
 }
 
-export function parseDiffRows(lines) {
+export function parseDiffRows(lines, lang = "plain") {
   let oldLine = 0;
   let newLine = 0;
   return lines.map((line, index) => {
@@ -222,46 +223,51 @@ export function parseDiffRows(lines) {
     if (match) {
       oldLine = Number(match[1]);
       newLine = Number(match[2]);
-      return { id: `h-${index}`, kind: "@", oldLine: null, newLine: null, text: line };
+      return { id: `h-${index}`, kind: "@", oldLine: null, newLine: null, text: line, tokens: null };
     }
     const kind = line[0];
     if (kind === "-") {
-      const row = { id: `d-${oldLine}-${index}`, kind: "-", oldLine, newLine: null, text: untab(line.slice(1)) };
+      const text = untab(line.slice(1));
+      const row = { id: `d-${oldLine}-${index}`, kind: "-", oldLine, newLine: null, text, tokens: tokenizeLine(text, lang) };
       oldLine++;
       return row;
     }
     if (kind === "+") {
-      const row = { id: `a-${newLine}-${index}`, kind: "+", oldLine: null, newLine, text: untab(line.slice(1)) };
+      const text = untab(line.slice(1));
+      const row = { id: `a-${newLine}-${index}`, kind: "+", oldLine: null, newLine, text, tokens: tokenizeLine(text, lang) };
       newLine++;
       return row;
     }
     if (kind === " ") {
-      const row = { id: `c-${newLine}-${index}`, kind: " ", oldLine, newLine, text: untab(line.slice(1)) };
+      const text = untab(line.slice(1));
+      const row = { id: `c-${newLine}-${index}`, kind: " ", oldLine, newLine, text, tokens: tokenizeLine(text, lang) };
       oldLine++;
       newLine++;
       return row;
     }
-    return { id: `m-${index}`, kind: "", oldLine: null, newLine: null, text: line };
+    return { id: `m-${index}`, kind: "", oldLine: null, newLine: null, text: line, tokens: [{ kind: "comment", text: line }] };
   });
 }
 
 export async function loadFileDiff(repo, file, on) {
-  if (!repo?.root || !file) return { rows: [], add: 0, del: 0 };
+  if (!repo?.root || !file) return { rows: [], add: 0, del: 0, lang: "plain" };
+  const lang = detectLanguage(file.path);
   if (file.fresh || (!repo.hasHead && file.status === "A")) {
     const text = await readTextFile(`${repo.root}/${file.path}`, { on }).catch(() => null);
     if (text === null) {
-      return { rows: parseDiffRows(["Cannot preview this file (binary, too large, or unreadable)"]), add: 0, del: 0 };
+      return { rows: parseDiffRows(["Cannot preview this file (binary, too large, or unreadable)"]), add: 0, del: 0, lang };
     }
     if (text.includes("\0")) {
-      return { rows: parseDiffRows(["Binary file · no text diff"]), add: 0, del: 0 };
+      return { rows: parseDiffRows(["Binary file · no text diff"]), add: 0, del: 0, lang };
     }
     const total = countLines(text);
     const rawLines = text.slice(0, 400000).replace(/\n$/, "").split("\n").slice(0, 1500);
     const lines = [`@@ -0,0 +1,${total} @@`, ...rawLines.map((l) => `+${l}`)];
     return {
-      rows: parseDiffRows(lines.map((l) => (l.length > 2000 ? l.slice(0, 2000) + "…" : l))),
+      rows: parseDiffRows(lines.map((l) => (l.length > 2000 ? l.slice(0, 2000) + "…" : l)), lang),
       add: total,
       del: 0,
+      lang,
     };
   }
 
@@ -278,8 +284,9 @@ export async function loadFileDiff(repo, file, on) {
     ? [file.binary ? "Binary file changed" : "No text diff available"]
     : all.slice(firstHunk, firstHunk + 1500);
   return {
-    rows: parseDiffRows(lines.map((l) => (l.length > 2000 ? l.slice(0, 2000) + "…" : l))),
+    rows: parseDiffRows(lines.map((l) => (l.length > 2000 ? l.slice(0, 2000) + "…" : l)), lang),
     add: file.add,
     del: file.del,
+    lang,
   };
 }
