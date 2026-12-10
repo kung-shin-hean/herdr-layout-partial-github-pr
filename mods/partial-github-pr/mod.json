@@ -1,0 +1,13 @@
+{
+  "place": "none",
+  "title": "Partial GitHub PR",
+  "focusable": true,
+  "palette": [
+    {
+      "title": "Toggle Partial GitHub PR panel",
+      "command": "layout.toggle",
+      "args": { "id": "pr-panel" },
+      "words": "pr review diff github approve reject changes"
+    }
+  ]
+}

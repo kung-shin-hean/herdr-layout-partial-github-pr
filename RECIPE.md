@@ -1,0 +1,130 @@
+# Partial GitHub PR
+
+Herdr's default workspace layout with a docked, GitHub-style pull request review panel along the right edge of the terminal sheet. While coding agents work in the center terminals, the developer reads the live branch-plus-working-tree diff on the right, clicks diff lines to queue inline comments, marks files viewed, and submits Comment, Request changes, or Approve reviews that dispatch directly to the active agent terminal and track its live reaction.
+
+![Partial GitHub PR](preview.png)
+
+## What you see
+
+The layout inherits the user's Herdr theme, fonts, and dark/light appearance (`background: chrome` on the root, `terminal_padding: [6, 18]`, `titlebar: none`, macOS `traffic_lights: [12, 16]`). Left to right, the window has two top-level columns:
+
+- **Left sidebar** (268px default, 44–480px range, folds to a 76px macOS / 44px Linux-Windows rail or hides via the `sidebar_button` layout option):
+  - **Top bar** (46px, window drag handle): search/command trigger and sidebar collapse button.
+  - **Spaces & Agents lists** (equal weight split, min 90px each, 1px `border` divider turning `accent` on hover/drag): grouped spaces and live agent list with helpers.
+  - **Footer** (32px): machine indicator and settings button.
+- **Work area** (remaining width, stacked top to bottom):
+  - **Tab bar** (46px, window drag handle, 35px active tab height with 9px rounded top corners and curved 9×9px feet joining the sheet): open tabs with program icons, agent status indicators, `+` new-tab menu button, and right-aligned panel toggles (`Files`, `Changes`, and `PR`). The `PR` button highlights with `selected` while the right panel is open and displays either a numeric `accent` badge for queued pending inline comments or a 6px status dot (`ansi2` when Approved, `ansi1` when Changes requested).
+  - **Sheet** (11px outer corners cut against `chrome`, 8px right and bottom margins, 1px `border` dividers turning `accent` on hover/drag; switches to rounded 11px cards with 4/8/12px gaps when `pane_gaps` is enabled):
+    - **Terminal area** (flexible width): active tab's split panes with 32px headers (`program_background: true`), 1px `accent` focus border (suppressed on a lone pane), and 0.15 `veil` over unfocused panes.
+    - **Optional Files / Changes drawer** (hidden by default, 368px default, 280–900px): Herdr's built-in Files and Changes stack, toggled from the tab bar and remembered per space.
+    - **Partial GitHub PR panel** (visible by default, 480px default, 340–960px, `background` fill, 12.5px UI text):
+      1. **PR Header** (12px horizontal padding, 10px top / 8px bottom, 1px bottom `border`): auto-derived PR title (13.5px semibold, truncated), optional `Reset` button (shown when review state exists), and 24×24px `Refresh` button (spins while loading). Second row shows a 20px rounded status pill (`Open` in `ansi2` tint, `Approved` in `ansi2` tint with check icon, or `Changes requested` in `ansi1` tint with cross-circle icon), a clickable 20px branch-comparison pill (`base ← head ▾`), and right-aligned `+add` (`ansi2`) / `−del` (`ansi1`) totals. Clicking the branch pill opens an inline selector box (`surface` fill, 8px radius) to switch between `Branch + working tree` and `Working tree only` or pick any local base branch.
+      2. **Agent Target Strip** (32px, `surface` background, tinted with `working` or `blocked` at ~7% opacity when active): clickable target agent chip (13px program icon, agent name, `raised` address pill such as `t1f`), live status indicator + text, and a `Switch ▾` button when more than one terminal/agent exists. Clicking `Switch` expands a list of up to 8 candidate terminals.
+      3. **PR Navigation Tabs** (34px, 1px bottom `border`): `Conversation` (count of reviews + inline comments) and `Files changed` (file count + `N new` `accent` badge when pending comments exist), underlined with a 2px `accent` bar when active. On `Files changed`, a right-aligned `Hide files` / `Show files` toggle collapses the file list.
+      4. **Main Body** (fills remaining height):
+         - **Conversation tab**: scrollable stack with a `Pull Request Summary` card (viewed file progress, branch/commit summary, and up to 8 commits with mono SHA badges), an `Inline comments` section (cards showing clickable `file:line`, `Pending`/`Sent`/`Resolved` badge, quoted tinted diff line, body, `Resolve`/`Reopen`, and remove `×`), and a `Review activity` timeline (cards with verdict pill, target agent, relative timestamp, summary, and inline comment count).
+         - **Files changed tab**: collapsible scrollable file list (up to 148px height; 26px rows with 10.5px status letter `A`/`M`/`D`/`U`, dim directory prefix, filename, comment count pill, `+add`/`−del`, and 16×16px `Viewed` checkbox), a 30px `raised` sticky file bar (mono path, `"Click line to comment"` hint, and `Viewed` toggle button), and a scrollable interactive unified diff view (mono font at terminal `font_size - 1`, clamped 11–13px; `accent`-tinted hunk headers, 30px old and 30px new right-aligned line-number gutters, 10px `+`/`-` column, subtle `ansi2`/`ansi1` line tints). Clicking any code line embeds an inline comment card (`surface` fill, `accent` top/bottom border, 2–5 row auto-growing textarea, `Cancel` and `Add comment` buttons) directly beneath that line; saved comments render inline right beneath their target line.
+      5. **Submit Review Footer** (`surface` background, 1px top `border`, 10px padding): optional dismissible notice banner, collapsible `Submit review` header with queued inline comment count or target agent hint, 2–5 row auto-growing summary textarea, and three 30px action buttons: `Comment` (`raised` with `input` border), `Request changes` (`ansi1` tinted fill/border and text), and `Approve` (solid `ansi2` fill with WCAG-contrasting text).
+
+## How it behaves
+
+- **Agent statuses:**
+  - `working`: 11px spinning ring in `working` color inside the agent strip, `"Working on changes…"` label, and subtle `working` row tint. Tab bar shows a 12px `working` spinner.
+  - `blocked`: 6px `blocked` dot inside the agent strip, `"Needs your input"` label, and subtle `blocked` row tint. Clicking the agent chip focuses that agent terminal immediately. Tab bar shows a 6px `blocked` dot.
+  - `done`: 6px `done` dot and `"Finished — ready to review"`. When the target agent transitions from `working` to `done` or `idle`, the panel automatically triggers a git refresh and notes `"<Agent> finished — refreshing diff"`. Tab bar shows a 6px `done` dot.
+  - `idle`: 6px `dim` dot and `"Ready for review"` (or the last refresh note).
+- **Clicks and hovers:**
+  - Clicking `PR` in the top tab bar toggles the docked `pr-panel` column; clicking `Files` or `Changes` opens or hides the adjacent `panel` stack and remembers the choice per space.
+  - Dragging the vertical divider between `main`, `panel`, and `pr-panel` resizes the columns (hover highlights the 1px divider in `accent`).
+  - Clicking a file row loads its diff; clicking its `Viewed` checkbox marks it reviewed (dimming the filename and updating the `viewed/total` counter).
+  - Clicking any `+`, `-`, or context diff line opens an inline comment composer below that line; clicking the same line again closes it. Hovering a code line highlights it in `accent` tint and shows a full-line tooltip for lines longer than 64 characters.
+  - Clicking `Add comment` queues the inline comment as `Pending` and updates the `PR` tab badge.
+  - Clicking `Request changes` or `Comment` requires a summary or at least one pending inline comment; otherwise it shows a warning banner. When valid, it formats a structured Markdown review prompt (verdict, branch/base, summary, numbered `file:line` inline comments with code snippets) and sends it with Enter to the target terminal via `hc send`. Sent comments switch to `Sent`, a review entry is added to the timeline, PR status updates (`Changes requested` on reject, unchanged on plain comment), and a Herdr toast fires.
+  - Clicking `Approve` works with or without text, sets PR status to `Approved`, and follows the `approve_action` layout option in Settings > Look: `commit_push` (default, tells the agent to commit and push), `notify_agent` (tells the agent it is approved and ready to wrap up), or `local_only` (records approval locally without sending to any terminal).
+  - If no terminal target exists or `hc send` fails, the formatted review prompt is copied to the system clipboard and a warning/error notice and toast appear.
+  - Clicking a `file:line` link in `Conversation` switches to `Files changed` and opens that file. Clicking `Resolve`/`Reopen` toggles a sent comment's resolved state; clicking `×` removes a comment; clicking `Reset` clears stored review status, comments, and timeline for the current repo+branch.
+- **Keys:**
+  - `Escape` inside the PR panel cancels an open inline comment composer, blurs the summary textarea, or closes the base/target picker.
+  - `Cmd+Enter` / `Ctrl+Enter` inside the inline comment textarea submits the inline comment.
+  - `pane.go` can navigate focus into the PR panel (`focusable: true`); command palette includes `"Toggle Partial GitHub PR panel"`.
+- **Live updates and motion:**
+  - Local repositories are watched with `watchFolder` (250ms debounce) and polled every 10s while the window is active; polling pauses automatically when `window()?.visible === false` and restarts on render.
+  - Spinners use native `.spin(900)` motion (no animation timers).
+
+## Built from
+
+### Layout tree (`layouts/partial-github-pr.json`)
+
+```
+root (row, title: "Partial GitHub PR", titlebar: "none", traffic_lights: [12, 16], background: "chrome", terminal_padding: [6, 18])
+├── sidebar (column, px: 268, min: 44, max: 480, resizable: false)
+│   ├── sidebar-top (block, px: 46, window_drag: true)         → mod: "sheet-side" { part: "top" }
+│   ├── sidebar-lists (column, divider: 1px border/accent)
+│   │   ├── spaces (block, weight: 1, min: 90)                 → mod: "sheet-side" { part: "spaces" }
+│   │   └── agents (block, weight: 1, min: 90)                 → mod: "sheet-side" { part: "agents" }
+│   └── sidebar-footer (block, px: 32)                         → mod: "sheet-side" { part: "foot" }
+└── work (column, resizable: false)
+    ├── tabs (block, px: 46, window_drag: true)                → mod: "partial-github-pr-tabs"
+    ├── work-body (row, resizable: false)
+    │   ├── sheet-left-margin (row, px: 8, hidden: true)
+    │   ├── sheet (row, background: "background", corners: [11,11,11,11] outside "chrome", divider: 1px border/accent)
+    │   │   ├── main (block, background: "border")             → tab: "active", pane header mod: "sheet-pane" (32px, program_background: true)
+    │   │   ├── panel (column, hidden: true, px: 368, min: 280, max: 900, padding: [1, 0])
+    │   │   │   └── panel-body (stack, active: "files")
+    │   │   │       ├── files (block)                          → mod: "files" { bare: true }
+    │   │   │       └── changes (block)                        → mod: "changes" { bare: true }
+    │   │   └── pr-panel (column, px: 480, min: 340, max: 960, padding: [1, 0])
+    │   │       └── pr-review (block)                          → mod: "partial-github-pr" { bare: true }
+    │   └── sheet-right-margin (row, px: 8)
+    └── work-bottom (row, px: 8)
+```
+
+Layout options in `layouts/partial-github-pr.json`:
+- `approve_action`: choice (`commit_push`, `notify_agent`, `local_only`; default `commit_push`).
+- `pane_gaps`: choice (`off`, `4`, `8`, `12`; default `off`) with `set` patches updating `sheet`, `main`, `panel`, and `pr-panel`.
+- `sidebar_button`: choice (`rail`, `hide`; default `rail`).
+- `space_marks`: choice (`color`, `letter`; default `color`).
+- `helpers`: choice (`show`, `folded`; default `show`).
+
+### Mods and props
+
+- **Shipped mods used:** `sheet-side` (`{ part: "top" | "spaces" | "agents" | "foot" }`), `sheet-pane`, `files` (`{ bare: true }`), `changes` (`{ bare: true }`), plus popup overlays `menu` and `new-menu`, and icons from `mods/workspace-chrome/`, `mods/pane/`, `mods/files/`, `mods/changes/`, `mods/tabs/`.
+- **`mods/partial-github-pr/`** (`{ bare: true }`, `focusable: true`, palette entry for `layout.toggle { id: "pr-panel" }`):
+  - `main.js`: PR header, base/mode picker, agent reaction strip, Conversation and Files changed tabs, inline diff comment composer, and Submit review footer.
+  - `git.js`: non-locking `git` queries (`rev-parse`, `branch`, `for-each-ref`, `status`, `merge-base`, `log`, `diff --numstat`, `diff --name-status`, `diff`) and untracked file reading via `readTextFile`.
+  - `agent.js`: target terminal discovery (`agents()`, `panes()`, `spaces()`, `focused()`), review prompt formatting, and `hc(["send", address, prompt])` dispatch.
+  - `state.js`: per-`root::branch` persistence in `localStorage` (`partial-github-pr.reviews.v1`, capped at 40 entries) and badge sync to `shared("partial-github-pr.badge")`.
+- **`mods/partial-github-pr-tabs/`** (no props; opens itself as a popup with `{ hidden }` for overflow tabs):
+  - `main.js` and `sidebar.js`: tab strip cloned from `sheet-tabs`, adding the `PR` toggle button with live badge from `shared("partial-github-pr.badge")`.
+
+### Herdr APIs, commands, external programs, and art
+
+- **`herdr` functions:** `spaces`, `panes`, `agents`, `focused`, `checking`, `run`, `notify`, `exec`, `hc`, `readTextFile`, `watchFolder`, `theme`, `settings`, `window`, `props`, `layout`, `layoutOptions`, `shared`, `setShared`, `openOverlay`, `closeOverlay`, `nextCommand`.
+- **App commands called:** `layout.toggle`, `layout.show`, `layout.hide`, `layout.select`, `layout.resize`, `agent.focus`, `pane.focus`, `tab.select`, `tab.move`, `tab.rename`, `tab.close`, `tab.next`, `tab.prev`, `window.minimize`, `window.maximize`, `window.close`.
+- **Mod commands handled (`nextCommand`):** `partial-github-pr.focus`, `partial-github-pr.refresh`.
+- **Programs run:** `git` (on the active space's machine via `exec(..., { cwd, on })`) and `hc send <terminal> <text>` (via `hc(...)`).
+- **Art:**
+  - `mods/partial-github-pr/`: `preview.svg` (144×92 layout thumbnail), `pr.svg`, `check.svg`, `changes.svg`, `comment.svg`, `file.svg`, `refresh.svg`, `chevron-down.svg`, `chevron-right.svg`, `x.svg`.
+  - `mods/partial-github-pr-tabs/`: `foot-left.svg`, `foot-right.svg`, `pr.svg`.
+
+## Watch out
+
+- **Never call `cx.notify()` synchronously inside `render()`:** `refresh(cx)` is invoked from both `render(cx)` (when the focused folder changes) and event handlers. Calling `cx.notify()` synchronously in `refresh()` causes GPUI to abort rendering with `cx.notify() is not allowed during the 'render' phase`. Keep `cx.notify()` strictly inside `cx.spawn` callbacks and explicit event handlers.
+- **Never pass `undefined` to `.tooltip(...)`:** GPUI's `.tooltip(text)` rejects non-string values at render time. Gate conditional tooltips with `.when(cond, el => el.tooltip(text))`.
+- **Wrap `pr-panel` in a `column` node, not a bare `block`:** Layout `corners` only apply to `row`, `column`, and `stack` nodes; wrapping `pr-review` in `pr-panel` (`type: "column"`) lets `pane_gaps` apply 11px rounded corners cleanly.
+- **Plain scroll list instead of `v_virtual_list` for the interactive diff:** `v_virtual_list` forbids `on_click` inside its row renderer. The diff view uses `v_flex().overflow_y_scroll()` paired with `Scrollbar.vertical("pr-diff-scroll")`, rendering the first 350 rows initially with a `"Show more lines"` button (+400 per click).
+- **Prevent `watchFolder` feedback loops:** Every read-only `git` invocation passes `--no-optional-locks -c core.fsmonitor=false -c diff.autoRefreshIndex=false` so reading git state never mutates `.git/` and re-triggers `watchFolder`.
+- **Retained text inputs and `checking()` guards:** Create both `TextareaState` handles (`reviewInput`, `inlineInput`) once in `init()`, never in `render()`. Guard `if (checking()) return;` before timers, `watchFolder`, `refresh()`, `nextCommand()`, `localStorage` writes, and `setShared()` so `herdr-app check` passes with zero side effects.
+- **Limits:** At most 500 changed files listed per PR, 30 commits fetched in the summary card, 1,500 diff lines / 400 KB per file, 2,000 characters per diff line, and 40 stored `root::branch` review records in `localStorage`.
+- **Assumptions:** Expects `git` on the active space's machine (`PATH`) and `hc` running for terminal dispatch. When no git repo is open, the panel shows `"Not a git repository"`. When on the default branch itself (`main`/`master`), it automatically switches to `Working tree only` (`HEAD`) mode. When no terminal is open or `hc send` fails (e.g., blocked prompt), the review falls back to copying the formatted prompt to the clipboard.
+
+## Done when
+
+- `herdr-app check ~/.config/herdr-app/mods/partial-github-pr` exits 0 with no warnings.
+- `herdr-app check ~/.config/herdr-app/mods/partial-github-pr-tabs` exits 0 with no warnings.
+- `herdr-app do layout.switch --name partial-github-pr` switches cleanly and `herdr-app status` reports `"layout": "partial-github-pr"` and `"errors": []`.
+- Opening a space in a git repository on a feature branch displays the PR title, `Open` pill, `base ← head` branch comparison, commit summary in `Conversation`, and file list + unified diff in `Files changed`.
+- Clicking any diff line opens an inline comment box beneath that line; adding a comment queues it as `Pending` and updates the `PR` badge in the top tab bar.
+- Clicking `Request changes`, `Comment`, or `Approve` (with `approve_action` set to `commit_push` or `notify_agent`) dispatches the formatted review to the selected terminal via `hc send`, records the review in `Conversation`, updates the PR status pill, and refreshes the diff automatically when a working agent finishes.
+- Clicking the `PR` button in the top tab bar hides and restores the right-hand PR panel without disturbing the center terminals.
+- Switching `Pane gaps` (`off`, `4`, `8`, `12`) and `Approve action` in Settings > Look updates the layout and approval behavior live with no `layout.error`.

@@ -1,0 +1,285 @@
+import { exec, readTextFile } from "herdr";
+
+// Never write under .git during reads so watchFolder doesn't self-trigger.
+const READ = [
+  "--no-optional-locks",
+  "-c", "core.fsmonitor=false",
+  "-c", "diff.autoRefreshIndex=false",
+];
+
+const untab = (text) =>
+  text.replace(/[^\t]*\t/g, (s) =>
+    s.slice(0, -1).padEnd((s.length - 1) - ((s.length - 1) % 4) + 4)
+  );
+
+const countLines = (text) =>
+  text ? text.split("\n").length - Number(text.endsWith("\n")) : 0;
+
+function git(root, on, args) {
+  return exec("git", [...READ, ...args], { cwd: root, on });
+}
+
+export function humanizeTitle(branch, repoName, commits, isWorktreeOnly) {
+  if (commits.length > 0 && commits[0].subject) {
+    return commits[0].subject;
+  }
+  if (branch && !isWorktreeOnly && branch !== "main" && branch !== "master" && branch !== "HEAD") {
+    const cleaned = branch
+      .replace(/^(feat|feature|fix|bugfix|chore|refactor|docs|test|perf|ci)\//i, (_, p) => `${p.toLowerCase()}: `)
+      .replace(/[-_]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+  }
+  return `${repoName || "Repository"} — local changes`;
+}
+
+async function detectBaseBranch(root, on, branch, branches) {
+  // 1. Check origin/HEAD symbolic ref
+  const sym = await git(root, on, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).catch(() => null);
+  if (sym?.code === 0) {
+    const ref = sym.stdout.trim();
+    const short = ref.replace(/^origin\//, "");
+    if (branches.includes(short)) return short;
+    if (ref) return ref;
+  }
+  // 2. Check common default branches
+  for (const candidate of ["main", "master", "develop", "trunk"]) {
+    if (branches.includes(candidate)) return candidate;
+  }
+  for (const candidate of ["origin/main", "origin/master"]) {
+    const ok = await git(root, on, ["rev-parse", "--verify", "--quiet", candidate]).catch(() => null);
+    if (ok?.code === 0) return candidate;
+  }
+  return branch || "HEAD";
+}
+
+export async function loadRepoPR(cwd, on, { baseOverride, modeOverride } = {}) {
+  const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
+  if (top.code !== 0) {
+    return { error: "Not a git repository" };
+  }
+  const root = top.stdout.trim();
+  const repoName = root.split("/").filter(Boolean).pop() || root;
+
+  const [branchRes, headRes, branchesRes, statusRes] = await Promise.all([
+    git(root, on, ["branch", "--show-current"]),
+    git(root, on, ["rev-parse", "--verify", "--quiet", "HEAD"]),
+    git(root, on, ["for-each-ref", "--format=%(refname:short)", "refs/heads"]),
+    git(root, on, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]),
+  ]);
+
+  const hasHead = headRes.code === 0;
+  const branch = branchRes.stdout.trim() || (hasHead ? headRes.stdout.trim().slice(0, 7) : "unborn");
+  const branches = branchesRes.code === 0
+    ? branchesRes.stdout.split("\n").map((s) => s.trim()).filter(Boolean)
+    : [];
+
+  let base = baseOverride && baseOverride !== "__auto__" ? baseOverride : await detectBaseBranch(root, on, branch, branches);
+  if (base && base !== "HEAD") {
+    const valid = await git(root, on, ["rev-parse", "--verify", "--quiet", base]).catch(() => null);
+    if (valid?.code !== 0) base = await detectBaseBranch(root, on, branch, branches);
+  }
+
+  const sameBranch = !hasHead || !base || base === branch || base === "HEAD";
+  const effectiveMode = modeOverride === "worktree" || sameBranch ? "worktree" : "branch";
+
+  let diffRef = "HEAD";
+  let mergeBase = null;
+  let commits = [];
+
+  if (effectiveMode === "branch" && hasHead && base) {
+    const mbRes = await git(root, on, ["merge-base", base, "HEAD"]).catch(() => null);
+    if (mbRes?.code === 0 && mbRes.stdout.trim()) {
+      mergeBase = mbRes.stdout.trim();
+      diffRef = mergeBase;
+      const logRes = await git(root, on, ["log", "--max-count=30", "--format=%h%x09%s%x09%cr", `${mergeBase}..HEAD`]);
+      if (logRes.code === 0 && logRes.stdout.trim()) {
+        commits = logRes.stdout.trim().split("\n").map((line) => {
+          const [sha, subject, when] = line.split("\t");
+          return { sha, subject: subject || "", when: when || "" };
+        });
+      }
+    }
+  }
+
+  // Gather untracked & working-tree status
+  const statusEntries = statusRes.code === 0 ? statusRes.stdout.split("\0").filter(Boolean) : [];
+  const untracked = new Set();
+  const dirtyMap = new Map();
+  for (const entry of statusEntries) {
+    const xy = entry.slice(0, 2);
+    const filePath = entry.slice(3);
+    if (xy === "??") untracked.add(filePath);
+    else dirtyMap.set(filePath, xy);
+  }
+
+  // Gather diff stats & status against diffRef (includes both branch commits + working tree!)
+  const filesMap = new Map();
+  if (hasHead) {
+    const [numRes, nameStatusRes] = await Promise.all([
+      git(root, on, ["diff", diffRef, "--numstat", "-z", "--no-renames"]),
+      git(root, on, ["diff", diffRef, "--name-status", "-z", "--no-renames"]),
+    ]);
+
+    if (nameStatusRes.code === 0) {
+      const parts = nameStatusRes.stdout.split("\0");
+      for (let i = 0; i + 1 < parts.length; i += 2) {
+        const st = parts[i];
+        const filePath = parts[i + 1];
+        if (!st || !filePath) continue;
+        const code = st[0];
+        filesMap.set(filePath, {
+          path: filePath,
+          status: code === "A" || code === "D" || code === "M" || code === "U" ? code : "M",
+          add: 0,
+          del: 0,
+          binary: false,
+          fresh: false,
+          dirty: dirtyMap.has(filePath),
+        });
+      }
+    }
+
+    if (numRes.code === 0) {
+      for (const entry of numRes.stdout.split("\0").filter(Boolean)) {
+        const [a, d, ...rest] = entry.split("\t");
+        if (!rest.length) continue;
+        const filePath = rest.join("\t");
+        const existing = filesMap.get(filePath) ?? {
+          path: filePath,
+          status: "M",
+          add: 0,
+          del: 0,
+          binary: false,
+          fresh: false,
+          dirty: dirtyMap.has(filePath),
+        };
+        existing.add = Number(a) || 0;
+        existing.del = Number(d) || 0;
+        existing.binary = a === "-";
+        filesMap.set(filePath, existing);
+      }
+    }
+  } else {
+    // Repo with no HEAD commit yet: use staged + unstaged
+    for (const [filePath, xy] of dirtyMap.entries()) {
+      filesMap.set(filePath, {
+        path: filePath,
+        status: xy.includes("D") ? "D" : xy.includes("A") ? "A" : "M",
+        add: 0,
+        del: 0,
+        binary: false,
+        fresh: xy.includes("A"),
+        dirty: true,
+      });
+    }
+  }
+
+  // Add untracked files
+  for (const filePath of untracked) {
+    if (!filesMap.has(filePath)) {
+      filesMap.set(filePath, {
+        path: filePath,
+        status: "A",
+        add: 0,
+        del: 0,
+        binary: false,
+        fresh: true,
+        dirty: true,
+      });
+    }
+  }
+
+  const allFiles = Array.from(filesMap.values()).sort((a, b) => a.path.localeCompare(b.path));
+  const limited = allFiles.length > 500;
+  const files = allFiles.slice(0, 500);
+
+  return {
+    root,
+    repoName,
+    branch,
+    base,
+    branches,
+    hasHead,
+    diffRef: hasHead ? diffRef : null,
+    mergeBase,
+    effectiveMode,
+    sameBranch,
+    commits,
+    files,
+    limited,
+    title: humanizeTitle(branch, repoName, commits, effectiveMode === "worktree"),
+    error: null,
+  };
+}
+
+export function parseDiffRows(lines) {
+  let oldLine = 0;
+  let newLine = 0;
+  return lines.map((line, index) => {
+    const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+    if (match) {
+      oldLine = Number(match[1]);
+      newLine = Number(match[2]);
+      return { id: `h-${index}`, kind: "@", oldLine: null, newLine: null, text: line };
+    }
+    const kind = line[0];
+    if (kind === "-") {
+      const row = { id: `d-${oldLine}-${index}`, kind: "-", oldLine, newLine: null, text: untab(line.slice(1)) };
+      oldLine++;
+      return row;
+    }
+    if (kind === "+") {
+      const row = { id: `a-${newLine}-${index}`, kind: "+", oldLine: null, newLine, text: untab(line.slice(1)) };
+      newLine++;
+      return row;
+    }
+    if (kind === " ") {
+      const row = { id: `c-${newLine}-${index}`, kind: " ", oldLine, newLine, text: untab(line.slice(1)) };
+      oldLine++;
+      newLine++;
+      return row;
+    }
+    return { id: `m-${index}`, kind: "", oldLine: null, newLine: null, text: line };
+  });
+}
+
+export async function loadFileDiff(repo, file, on) {
+  if (!repo?.root || !file) return { rows: [], add: 0, del: 0 };
+  if (file.fresh || (!repo.hasHead && file.status === "A")) {
+    const text = await readTextFile(`${repo.root}/${file.path}`, { on }).catch(() => null);
+    if (text === null) {
+      return { rows: parseDiffRows(["Cannot preview this file (binary, too large, or unreadable)"]), add: 0, del: 0 };
+    }
+    if (text.includes("\0")) {
+      return { rows: parseDiffRows(["Binary file · no text diff"]), add: 0, del: 0 };
+    }
+    const total = countLines(text);
+    const rawLines = text.slice(0, 400000).replace(/\n$/, "").split("\n").slice(0, 1500);
+    const lines = [`@@ -0,0 +1,${total} @@`, ...rawLines.map((l) => `+${l}`)];
+    return {
+      rows: parseDiffRows(lines.map((l) => (l.length > 2000 ? l.slice(0, 2000) + "…" : l))),
+      add: total,
+      del: 0,
+    };
+  }
+
+  const diffArgs = repo.diffRef
+    ? ["diff", repo.diffRef, "--no-ext-diff", "--no-textconv", "--no-color", "--", file.path]
+    : ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--", file.path];
+  const r = await git(repo.root, on, diffArgs);
+  if (r.code !== 0) {
+    throw new Error(r.stderr || "git diff failed");
+  }
+  const all = r.stdout.replace(/\n$/, "").split("\n");
+  const firstHunk = all.findIndex((l) => l.startsWith("@@"));
+  const lines = firstHunk < 0
+    ? [file.binary ? "Binary file changed" : "No text diff available"]
+    : all.slice(firstHunk, firstHunk + 1500);
+  return {
+    rows: parseDiffRows(lines.map((l) => (l.length > 2000 ? l.slice(0, 2000) + "…" : l))),
+    add: file.add,
+    del: file.del,
+  };
+}
