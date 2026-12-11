@@ -15,8 +15,9 @@ import {
   layoutOptions,
   nextCommand,
 } from "herdr";
-import { loadRepoPR, loadFileDiff } from "./git.js";
+import { loadRepoPR, loadFileDiff, loadFileContent } from "./git.js";
 import { detectLanguage, tokenColor } from "./highlight.js";
+import { isMarkdownFile, parseMarkdown, computeChangedLines } from "./markdown.js";
 import {
   reviewKey,
   emptyReview,
@@ -31,6 +32,8 @@ import {
   saveCachedAgyModels,
   loadHideIgnored,
   saveHideIgnored,
+  loadMdPreviewMode,
+  saveMdPreviewMode,
 } from "./state.js";
 import { resolveTarget, buildReviewPrompt, dispatchReviewToAgent } from "./agent.js";
 import {
@@ -78,8 +81,9 @@ function activeLocation() {
 const locationKey = () => JSON.stringify(activeLocation());
 
 const INITIAL_DIFF_LIMIT = 350;
+const INITIAL_MD_BLOCK_LIMIT = 120;
 
-const CODE_EXT_PRIORITY = [".cs", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".py", ".shader", ".hlsl", ".cpp", ".h"];
+const CODE_EXT_PRIORITY = [".cs", ".ts", ".tsx", ".js", ".jsx", ".md", ".rs", ".go", ".py", ".shader", ".hlsl", ".cpp", ".h"];
 
 function fileExt(filePath) {
   const base = (filePath || "").split("/").pop() || "";
@@ -144,6 +148,7 @@ function langLabel(lang) {
     case "json": return "JSON";
     case "yaml": return "YAML";
     case "shell": return "Shell";
+    case "markdown": return "MD";
     default: return null;
   }
 }
@@ -177,6 +182,10 @@ export default class PartialGithubPR extends View {
     this.diffRows = [];
     this.diffLimit = INITIAL_DIFF_LIMIT;
     this.diffLoading = false;
+    this.mdViewMode = loadMdPreviewMode(); // "preview" | "diff"
+    this.mdDoc = null;
+    this.mdBlockLimit = INITIAL_MD_BLOCK_LIMIT;
+    this.copiedBlockId = null;
     this.loading = false;
     this.sending = false;
     this.notice = null;
@@ -397,6 +406,9 @@ export default class PartialGithubPR extends View {
       this.repo = null;
       this.selectedFile = null;
       this.diffRows = [];
+      this.mdDoc = null;
+      this.mdBlockLimit = INITIAL_MD_BLOCK_LIMIT;
+      this.copiedBlockId = null;
       this.draftLine = null;
       this.basePickerOpen = false;
       this.targetPickerOpen = false;
@@ -434,6 +446,7 @@ export default class PartialGithubPR extends View {
           this.repo = result;
           this.repoKey = null;
           this.diffRows = [];
+          this.mdDoc = null;
           syncBadge(emptyReview(), 0);
           return;
         }
@@ -477,6 +490,7 @@ export default class PartialGithubPR extends View {
         if (this.selectedFile && !visibleFiles.some((f) => f.path === this.selectedFile)) {
           this.selectedFile = null;
           this.diffRows = [];
+          this.mdDoc = null;
           this.draftLine = null;
         }
         if (!this.selectedFile && visibleFiles.length > 0) {
@@ -486,11 +500,13 @@ export default class PartialGithubPR extends View {
           await this.loadSelectedDiff(context, cx);
         } else {
           this.diffRows = [];
+          this.mdDoc = null;
         }
       } catch (err) {
         if (this.isCurrent(context)) {
           this.repo = { error: String(err) };
           this.diffRows = [];
+          this.mdDoc = null;
         }
       } finally {
         if (this.context === context) {
@@ -506,21 +522,80 @@ export default class PartialGithubPR extends View {
     const file = this.repo?.files?.find((f) => f.path === this.selectedFile);
     if (!file) {
       this.diffRows = [];
+      this.mdDoc = null;
       return;
     }
+    const wantMarkdown = isMarkdownFile(file.path);
     this.diffLoading = true;
     cx.notify();
     try {
-      const diff = await loadFileDiff(this.repo, file, context.on);
+      const [diff, mdContent] = await Promise.all([
+        loadFileDiff(this.repo, file, context.on),
+        wantMarkdown ? loadFileContent(this.repo, file, context.on) : Promise.resolve(null),
+      ]);
       if (!this.isCurrent(context) || this.selectedFile !== file.path) return;
       if (file.fresh && diff.add > 0) file.add = diff.add;
       this.diffRows = diff.rows;
+      if (wantMarkdown && mdContent) {
+        if (mdContent.error) {
+          this.mdDoc = {
+            file: file.path,
+            blocks: [],
+            deleted: mdContent.deleted,
+            truncated: false,
+            changedCount: 0,
+            error: mdContent.error,
+          };
+        } else {
+          const changedLines = mdContent.deleted ? new Set() : computeChangedLines(diff.rows);
+          const parsed = parseMarkdown(mdContent.text, changedLines);
+          this.mdDoc = {
+            file: file.path,
+            blocks: parsed.blocks,
+            lineCount: parsed.lineCount,
+            deleted: mdContent.deleted,
+            truncated: mdContent.truncated || parsed.truncated,
+            changedCount: parsed.changedCount,
+            error: null,
+          };
+        }
+      } else {
+        this.mdDoc = null;
+      }
     } catch (err) {
       if (this.isCurrent(context) && this.selectedFile === file.path) {
         this.diffRows = [{ id: "err", kind: "", oldLine: null, newLine: null, text: `Cannot load diff: ${err}` }];
+        this.mdDoc = wantMarkdown
+          ? { file: file.path, blocks: [], deleted: false, truncated: false, changedCount: 0, error: `Cannot load preview: ${err}` }
+          : null;
       }
     } finally {
       if (this.context === context) this.diffLoading = false;
+    }
+  }
+
+  setMdViewMode(mode, cx) {
+    const next = mode === "diff" ? "diff" : "preview";
+    if (this.mdViewMode === next) return;
+    this.mdViewMode = next;
+    saveMdPreviewMode(next);
+    this.draftLine = null;
+    this.mdBlockLimit = INITIAL_MD_BLOCK_LIMIT;
+    cx.notify();
+  }
+
+  copyCodeBlock(blockId, code, cx) {
+    if (typeof code !== "string") return;
+    cx.write_to_clipboard(code);
+    this.copiedBlockId = blockId;
+    cx.notify();
+    if (!checking()) {
+      cx.timer.after(1500, (cx) => {
+        if (this.copiedBlockId === blockId) {
+          this.copiedBlockId = null;
+          cx.notify();
+        }
+      });
     }
   }
 
@@ -540,8 +615,11 @@ export default class PartialGithubPR extends View {
     this.selectedFile = filePath;
     this.tab = "files";
     this.diffLimit = INITIAL_DIFF_LIMIT;
+    this.mdBlockLimit = INITIAL_MD_BLOCK_LIMIT;
+    this.copiedBlockId = null;
     this.draftLine = null;
     this.diffRows = [];
+    this.mdDoc = null;
     const context = this.context;
     if (context) {
       cx.spawn(async (cx) => {
@@ -558,14 +636,18 @@ export default class PartialGithubPR extends View {
     if (!filtered.length) {
       this.selectedFile = null;
       this.diffRows = [];
+      this.mdDoc = null;
       this.draftLine = null;
       return;
     }
     if (!this.selectedFile || !filtered.some((f) => f.path === this.selectedFile)) {
       this.selectedFile = filtered[0].path;
       this.diffLimit = INITIAL_DIFF_LIMIT;
+      this.mdBlockLimit = INITIAL_MD_BLOCK_LIMIT;
+      this.copiedBlockId = null;
       this.draftLine = null;
       this.diffRows = [];
+      this.mdDoc = null;
       const context = this.context;
       if (context) {
         cx.spawn(async (cx) => {
@@ -2335,6 +2417,8 @@ export default class PartialGithubPR extends View {
       ? `Showing ${ignoredCount} gitignored file${ignoredCount === 1 ? "" : "s"} — click to hide`
       : "Showing files matched by .gitignore — click to hide";
     const currentFile = files.find((f) => f.path === this.selectedFile) ?? null;
+    const isMdFile = Boolean(currentFile && isMarkdownFile(currentFile.path));
+    const showMdPreview = isMdFile && this.mdViewMode === "preview";
     const fileComments = (path) => this.review.comments.filter((c) => c.file === path);
     const activeFileComments = currentFile ? fileComments(currentFile.path) : [];
     const visibleRows = this.diffRows.slice(0, this.diffLimit);
@@ -2741,7 +2825,65 @@ export default class PartialGithubPR extends View {
                   .child(currentLang)
               )
             )
-            .child(div().flex_none().text_size(10.5).text_color(t.dim).child("Click line to comment"))
+            .when(isMdFile, (bar) =>
+              bar.child(
+                h_flex()
+                  .flex_none()
+                  .items_center()
+                  .child(
+                    h_flex()
+                      .id("pr-md-mode-diff")
+                      .h(20)
+                      .px(6)
+                      .items_center()
+                      .rounded_l(5)
+                      .border_1()
+                      .border_color(!showMdPreview ? t.accent : t.border)
+                      .bg(!showMdPreview ? alpha(t.accent, "22") : t.background)
+                      .text_size(10.5)
+                      .when(!showMdPreview, (btn) => btn.font_semibold().text_color(t.foreground))
+                      .when(showMdPreview, (btn) =>
+                        btn.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+                      )
+                      .cursor_pointer()
+                      .tooltip("View raw unified diff (click any line to comment)")
+                      .on_mouse_down("left", stop)
+                      .on_click((_e, cx) => this.setMdViewMode("diff", cx))
+                      .child("Diff")
+                  )
+                  .child(
+                    h_flex()
+                      .id("pr-md-mode-preview")
+                      .h(20)
+                      .px(6)
+                      .gap(3)
+                      .items_center()
+                      .rounded_r(5)
+                      .border_y(1)
+                      .border_r(1)
+                      .border_color(showMdPreview ? t.accent : t.border)
+                      .bg(showMdPreview ? alpha(t.accent, "22") : t.background)
+                      .text_size(10.5)
+                      .when(showMdPreview, (btn) => btn.font_semibold().text_color(t.foreground))
+                      .when(!showMdPreview, (btn) =>
+                        btn.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+                      )
+                      .cursor_pointer()
+                      .tooltip("Preview rendered Markdown")
+                      .on_mouse_down("left", stop)
+                      .on_click((_e, cx) => this.setMdViewMode("preview", cx))
+                      .child(
+                        svg("mods/partial-github-pr/eye.svg")
+                          .size(10.5)
+                          .text_color(showMdPreview ? t.accent : t.muted)
+                      )
+                      .child("Preview")
+                  )
+              )
+            )
+            .when(!isMdFile, (bar) =>
+              bar.child(div().flex_none().text_size(10.5).text_color(t.dim).child("Click line to comment"))
+            )
             .child(
               h_flex()
                 .id("pr-file-viewed-btn")
@@ -2764,9 +2906,11 @@ export default class PartialGithubPR extends View {
             )
         )
       )
-      // Interactive Diff View
+      // Interactive Diff View or Rendered Markdown Preview
       .child(
-        div()
+        showMdPreview && currentFile
+          ? this.renderMarkdownPreview(t, currentFile, activeFileComments, monoFont, codeSize, stop)
+          : div()
           .flex_1()
           .min_h(0)
           .relative()
@@ -2930,82 +3074,11 @@ export default class PartialGithubPR extends View {
                     // Embedded inline comment composer
                     .when(isDraftOpen, (wrap) =>
                       wrap.child(
-                        v_flex()
-                          .px(10)
-                          .py(8)
-                          .gap(6)
-                          .bg(t.surface)
-                          .border_y(1)
-                          .border_color(t.accent)
-                          .on_mouse_down("left", stop)
-                          .child(
-                            h_flex()
-                              .items_center()
-                              .child(
-                                div()
-                                  .text_size(11)
-                                  .font_medium()
-                                  .text_color(t.accent)
-                                  .child(
-                                    `Comment on ${
-                                      row.newLine != null ? `L${row.newLine}` : `old L${row.oldLine}`
-                                    }`
-                                  )
-                              )
-                              .child(div().flex_1())
-                              .child(div().text_size(10).text_color(t.dim).child("⌘Enter to add · Esc to cancel"))
-                          )
-                          .child(
-                            div()
-                              .rounded(7)
-                              .border_1()
-                              .border_color(this.inlineTyping ? t.accent : t.input)
-                              .bg(t.background)
-                              .p(6)
-                              .child(
-                                Textarea.new(this.inlineInput)
-                                  .w_full()
-                                  .text_size(12)
-                                  .text_color(t.foreground)
-                              )
-                          )
-                          .child(
-                            h_flex()
-                              .gap(6)
-                              .justify_end()
-                              .child(
-                                h_flex()
-                                  .id("inline-cancel")
-                                  .h(26)
-                                  .px(10)
-                                  .items_center()
-                                  .rounded(6)
-                                  .border_1()
-                                  .border_color(t.border)
-                                  .bg(t.raised)
-                                  .text_size(11.5)
-                                  .text_color(t.muted)
-                                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                                  .cursor_pointer()
-                                  .on_click((_e, cx) => this.cancelDraft(cx))
-                                  .child("Cancel")
-                              )
-                              .child(
-                                h_flex()
-                                  .id("inline-add")
-                                  .h(26)
-                                  .px(10)
-                                  .items_center()
-                                  .rounded(6)
-                                  .bg(this.inlineText.trim() ? t.solid : t.raised)
-                                  .text_size(11.5)
-                                  .font_medium()
-                                  .text_color(this.inlineText.trim() ? t.solid_foreground : t.dim)
-                                  .when(Boolean(this.inlineText.trim()), (btn) => btn.cursor_pointer())
-                                  .on_click((_e, cx) => this.saveInlineComment(cx))
-                                  .child("Add comment")
-                              )
-                          )
+                        this.renderInlineComposer(
+                          t,
+                          row.newLine != null ? `L${row.newLine}` : `old L${row.oldLine}`,
+                          stop
+                        )
                       )
                     );
                 })
@@ -3040,6 +3113,890 @@ export default class PartialGithubPR extends View {
           )
           .child(Scrollbar.vertical("pr-diff-scroll").absolute().inset_0())
       );
+  }
+
+  renderInlineComposer(t, lineLabel, stop, framed = false) {
+    return v_flex()
+      .px(10)
+      .py(8)
+      .gap(6)
+      .bg(t.surface)
+      .when(framed, (el) => el.rounded(7).border_1())
+      .when(!framed, (el) => el.border_y(1))
+      .border_color(t.accent)
+      .on_mouse_down("left", stop)
+      .child(
+        h_flex()
+          .items_center()
+          .child(
+            div()
+              .text_size(11)
+              .font_medium()
+              .text_color(t.accent)
+              .child(`Comment on ${lineLabel}`)
+          )
+          .child(div().flex_1())
+          .child(div().text_size(10).text_color(t.dim).child("⌘Enter to add · Esc to cancel"))
+      )
+      .child(
+        div()
+          .rounded(7)
+          .border_1()
+          .border_color(this.inlineTyping ? t.accent : t.input)
+          .bg(t.background)
+          .p(6)
+          .child(
+            Textarea.new(this.inlineInput)
+              .w_full()
+              .text_size(12)
+              .text_color(t.foreground)
+          )
+      )
+      .child(
+        h_flex()
+          .gap(6)
+          .justify_end()
+          .child(
+            h_flex()
+              .id("inline-cancel")
+              .h(26)
+              .px(10)
+              .items_center()
+              .rounded(6)
+              .border_1()
+              .border_color(t.border)
+              .bg(t.raised)
+              .text_size(11.5)
+              .text_color(t.muted)
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .cursor_pointer()
+              .on_click((_e, cx) => this.cancelDraft(cx))
+              .child("Cancel")
+          )
+          .child(
+            h_flex()
+              .id("inline-add")
+              .h(26)
+              .px(10)
+              .items_center()
+              .rounded(6)
+              .bg(this.inlineText.trim() ? t.solid : t.raised)
+              .text_size(11.5)
+              .font_medium()
+              .text_color(this.inlineText.trim() ? t.solid_foreground : t.dim)
+              .when(Boolean(this.inlineText.trim()), (btn) => btn.cursor_pointer())
+              .on_click((_e, cx) => this.saveInlineComment(cx))
+              .child("Add comment")
+          )
+      );
+  }
+
+  renderMarkdownInline(inline, t, monoFont, stop, { size = 12.5, color = null, bold = false, keyPrefix = "in" } = {}) {
+    const baseColor = color ?? t.foreground;
+    if (!inline) {
+      return div().w_full().min_w(0).text_size(size).text_color(baseColor).child("");
+    }
+    if (inline.plainOnly) {
+      return div()
+        .w_full()
+        .min_w(0)
+        .text_size(size)
+        .text_color(baseColor)
+        .when(bold, (el) => el.font_semibold())
+        .child(inline.plainText);
+    }
+
+    return h_flex()
+      .w_full()
+      .min_w(0)
+      .flex_wrap()
+      .items_center()
+      .children(
+        inline.segments.map((seg, idx) => {
+          const isLong = typeof seg.text === "string" && seg.text.length > 38;
+
+          if (seg.kind === "code") {
+            const label = seg.text || " ";
+            return div()
+              .px(4)
+              .rounded(4)
+              .bg(t.raised)
+              .border_1()
+              .border_color(t.border)
+              .font_family(monoFont)
+              .text_size(Math.max(10.5, size - 1))
+              .text_color(t.ansi6)
+              .when(!isLong, (el) => el.flex_none())
+              .when(isLong, (el) => el.min_w(0).max_w(300).truncate().tooltip(label))
+              .child(label);
+          }
+
+          if (seg.kind === "link") {
+            const href = seg.href || "";
+            return div()
+              .id(`md-link-${keyPrefix}-${idx}`)
+              .text_size(size)
+              .text_color(t.accent)
+              .when(bold, (el) => el.font_semibold())
+              .cursor_pointer()
+              .hover((s) => s.underline())
+              .when(Boolean(href), (el) => el.tooltip(href))
+              .when(!isLong, (el) => el.flex_none())
+              .when(isLong, (el) => el.min_w(0).max_w(300).truncate())
+              .on_mouse_down("left", stop)
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                if (!href) return;
+                cx.write_to_clipboard(href);
+                this.notice = `Copied link: ${href}`;
+                this.noticeLevel = "info";
+                cx.notify();
+              })
+              .child(seg.text);
+          }
+
+          if (seg.kind === "image") {
+            const altText = seg.alt || seg.src || "image";
+            return h_flex()
+              .px(5)
+              .py(1)
+              .gap(4)
+              .flex_none()
+              .items_center()
+              .rounded(4)
+              .bg(t.raised)
+              .border_1()
+              .border_color(t.border)
+              .text_size(Math.max(10.5, size - 1))
+              .text_color(t.muted)
+              .when(Boolean(seg.src), (el) => el.tooltip(seg.src))
+              .child(svg("mods/partial-github-pr/eye.svg").size(10).text_color(t.accent))
+              .child(altText.length > 36 ? `${altText.slice(0, 35)}…` : altText);
+          }
+
+          if (seg.kind === "bold") {
+            return div()
+              .text_size(size)
+              .font_semibold()
+              .text_color(t.foreground)
+              .when(!isLong, (el) => el.flex_none())
+              .when(isLong, (el) => el.min_w(0).max_w(300).truncate().tooltip(seg.text))
+              .child(seg.text);
+          }
+
+          if (seg.kind === "bold_italic") {
+            return div()
+              .text_size(size)
+              .font_semibold()
+              .text_color(t.accent)
+              .when(!isLong, (el) => el.flex_none())
+              .when(isLong, (el) => el.min_w(0).max_w(300).truncate().tooltip(seg.text))
+              .child(seg.text);
+          }
+
+          if (seg.kind === "italic") {
+            return div()
+              .text_size(size)
+              .text_color(t.muted)
+              .when(bold, (el) => el.font_semibold())
+              .when(!isLong, (el) => el.flex_none())
+              .when(isLong, (el) => el.min_w(0).max_w(300).truncate().tooltip(seg.text))
+              .child(seg.text);
+          }
+
+          if (seg.kind === "strike") {
+            return div()
+              .text_size(size)
+              .text_color(t.dim)
+              .opacity(0.6)
+              .when(!isLong, (el) => el.flex_none())
+              .when(isLong, (el) => el.min_w(0).max_w(300).truncate().tooltip(seg.text))
+              .child(seg.text);
+          }
+
+          return div()
+            .text_size(size)
+            .text_color(baseColor)
+            .when(bold, (el) => el.font_semibold())
+            .when(!isLong, (el) => el.flex_none())
+            .when(isLong, (el) => el.min_w(0).max_w(300).truncate().tooltip(seg.text))
+            .child(seg.text);
+        })
+      );
+  }
+
+  renderMarkdownBlockBody(block, t, monoFont, codeSize, stop) {
+    if (block.type === "frontmatter") {
+      return v_flex()
+        .w_full()
+        .rounded(7)
+        .border_1()
+        .border_color(t.border)
+        .bg(t.surface)
+        .px(10)
+        .py(7)
+        .gap(4)
+        .children(
+          block.entries.map((entry) =>
+            h_flex()
+              .w_full()
+              .gap(8)
+              .items_start()
+              .child(
+                div()
+                  .min_w(72)
+                  .flex_none()
+                  .text_size(11)
+                  .font_medium()
+                  .text_color(t.dim)
+                  .child(entry.key)
+              )
+              .child(
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .text_size(11.5)
+                  .text_color(t.foreground)
+                  .child(entry.value)
+              )
+          )
+        );
+    }
+
+    if (block.type === "heading") {
+      const headingSize =
+        block.level === 1
+          ? 17.5
+          : block.level === 2
+          ? 15
+          : block.level === 3
+          ? 13.5
+          : block.level === 4
+          ? 12.5
+          : 12;
+      const headingColor =
+        block.level <= 4 ? t.foreground : block.level === 5 ? t.muted : t.dim;
+      return div()
+        .w_full()
+        .when(block.level <= 2, (el) =>
+          el.mt(4).pb(4).border_b(1).border_color(block.level === 1 ? t.border : alpha(t.border, "99"))
+        )
+        .when(block.level === 3, (el) => el.mt(3))
+        .when(block.level >= 4, (el) => el.mt(2))
+        .child(
+          this.renderMarkdownInline(block.inline, t, monoFont, stop, {
+            size: headingSize,
+            color: headingColor,
+            bold: true,
+            keyPrefix: block.id,
+          })
+        );
+    }
+
+    if (block.type === "hr") {
+      return div()
+        .w_full()
+        .py(4)
+        .child(div().w_full().h(1).bg(t.border));
+    }
+
+    if (block.type === "image") {
+      return h_flex()
+        .w_full()
+        .px(10)
+        .py(8)
+        .gap(8)
+        .items_center()
+        .rounded(7)
+        .border_1()
+        .border_color(t.border)
+        .bg(t.surface)
+        .when(Boolean(block.src), (el) => el.tooltip(block.src))
+        .child(svg("mods/partial-github-pr/eye.svg").size(13).flex_none().text_color(t.accent))
+        .child(
+          v_flex()
+            .flex_1()
+            .min_w(0)
+            .gap(2)
+            .child(div().truncate().text_size(11.5).font_medium().text_color(t.foreground).child(block.alt))
+            .child(
+              div()
+                .truncate()
+                .font_family(monoFont)
+                .text_size(10.5)
+                .text_color(t.dim)
+                .child(block.src)
+            )
+        );
+    }
+
+    if (block.type === "code") {
+      const copied = this.copiedBlockId === block.id;
+      return v_flex()
+        .w_full()
+        .rounded(7)
+        .border_1()
+        .border_color(t.border)
+        .bg(t.surface)
+        .overflow_hidden()
+        .child(
+          h_flex()
+            .h(26)
+            .px(9)
+            .gap(6)
+            .items_center()
+            .bg(t.raised)
+            .border_b(1)
+            .border_color(t.border)
+            .child(
+              div()
+                .text_size(10.5)
+                .font_medium()
+                .text_color(t.muted)
+                .child(block.langLabel || "Code")
+            )
+            .child(
+              div()
+                .text_size(10)
+                .text_color(t.dim)
+                .child(`${block.lines.length}${block.truncated ? "+" : ""} line${block.lines.length === 1 ? "" : "s"}`)
+            )
+            .child(div().flex_1())
+            .child(
+              h_flex()
+                .id(`pr-md-copy-${block.id}`)
+                .h(19)
+                .px(6)
+                .gap(4)
+                .items_center()
+                .rounded(4)
+                .text_size(10)
+                .text_color(copied ? t.ansi2 : t.muted)
+                .hover((s) => s.bg(t.hover).text_color(copied ? t.ansi2 : t.foreground))
+                .cursor_pointer()
+                .tooltip("Copy code block")
+                .on_mouse_down("left", stop)
+                .on_click((_e, cx) => {
+                  cx.stop_propagation();
+                  this.copyCodeBlock(block.id, block.code, cx);
+                })
+                .child(
+                  svg(copied ? "mods/partial-github-pr/check.svg" : "mods/partial-github-pr/copy.svg")
+                    .size(10)
+                )
+                .child(copied ? "Copied" : "Copy")
+            )
+        )
+        .child(
+          div()
+            .w_full()
+            .overflow_x_scroll()
+            .child(
+              v_flex()
+                .py(7)
+                .px(9)
+                .gap(1)
+                .children(
+                  block.lines.map((cl) => {
+                    const tokens = cl.tokens?.length ? cl.tokens : [{ kind: "plain", text: cl.text || " " }];
+                    return h_flex()
+                      .min_h(17)
+                      .items_center()
+                      .font_family(monoFont)
+                      .text_size(codeSize)
+                      .when(cl.changed, (row) => row.bg(alpha(t.ansi2, "16")).rounded(3).px(3))
+                      .children(
+                        tokens.map((tok) =>
+                          div()
+                            .flex_none()
+                            .text_color(tokenColor(tok.kind, t))
+                            .child(tok.text)
+                        )
+                      );
+                  })
+                )
+                .when(block.truncated, (el) =>
+                  el.child(
+                    div()
+                      .pt(4)
+                      .text_size(10.5)
+                      .text_color(t.dim)
+                      .child("… code block truncated (switch to Diff to inspect full source)")
+                  )
+                )
+            )
+        );
+    }
+
+    if (block.type === "blockquote") {
+      const alertColors = {
+        NOTE: t.ansi4,
+        TIP: t.ansi2,
+        IMPORTANT: t.ansi5,
+        WARNING: t.blocked,
+        CAUTION: t.ansi1,
+      };
+      const barColor = block.alert ? alertColors[block.alert] ?? t.accent : t.muted;
+      return div()
+        .relative()
+        .w_full()
+        .pl(12)
+        .pr(9)
+        .py(7)
+        .rounded(6)
+        .bg(block.alert ? alpha(barColor, "14") : t.surface)
+        .child(div().absolute().top(0).bottom(0).left(0).w(3).rounded(2).bg(barColor))
+        .child(
+          v_flex()
+            .w_full()
+            .gap(5)
+            .when(Boolean(block.alert), (el) =>
+              el.child(
+                div()
+                  .text_size(11)
+                  .font_semibold()
+                  .text_color(barColor)
+                  .child(block.alert)
+              )
+            )
+            .children(
+              block.blocks.map((child) =>
+                this.renderMarkdownBlockBody(child, t, monoFont, codeSize, stop)
+              )
+            )
+        );
+    }
+
+    if (block.type === "list") {
+      return v_flex()
+        .w_full()
+        .gap(4)
+        .children(
+          block.items.map((item, idx) =>
+            h_flex()
+              .w_full()
+              .items_start()
+              .gap(6)
+              .pl(item.indent * 16)
+              .when(item.changed, (row) => row.bg(alpha(t.ansi2, "10")).rounded(4).px(4).py(1))
+              .when(item.checked !== null, (row) =>
+                row.child(
+                  div()
+                    .mt(2)
+                    .size(14)
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(3)
+                    .border_1()
+                    .border_color(item.checked ? t.ansi2 : t.border)
+                    .when(item.checked, (box) => box.bg(alpha(t.ansi2, "24")).text_color(t.ansi2))
+                    .when(item.checked, (box) => box.child(svg("mods/partial-github-pr/check.svg").size(9)))
+                )
+              )
+              .when(item.checked === null && item.ordered, (row) =>
+                row.child(
+                  div()
+                    .min_w(18)
+                    .flex_none()
+                    .text_right()
+                    .text_size(12)
+                    .text_color(t.dim)
+                    .child(item.marker)
+                )
+              )
+              .when(item.checked === null && !item.ordered, (row) =>
+                row.child(
+                  div()
+                    .w(12)
+                    .flex_none()
+                    .pt(6)
+                    .flex()
+                    .justify_center()
+                    .child(
+                      div()
+                        .size(item.indent === 0 ? 5 : 4)
+                        .rounded(3)
+                        .bg(item.indent === 0 ? t.muted : t.dim)
+                    )
+                )
+              )
+              .child(
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .child(
+                    this.renderMarkdownInline(item.inline, t, monoFont, stop, {
+                      size: 12.5,
+                      color: item.checked ? t.muted : t.foreground,
+                      keyPrefix: `${block.id}-li-${idx}`,
+                    })
+                  )
+              )
+          )
+        );
+    }
+
+    if (block.type === "table") {
+      return div()
+        .w_full()
+        .rounded(7)
+        .border_1()
+        .border_color(t.border)
+        .bg(t.surface)
+        .overflow_x_scroll()
+        .child(
+          v_flex()
+            .w_full()
+            .child(
+              h_flex()
+                .w_full()
+                .bg(t.raised)
+                .border_b(1)
+                .border_color(t.border)
+                .children(
+                  block.headers.map((hdr, cIdx) => {
+                    const align = block.alignments[cIdx] || "left";
+                    return div()
+                      .flex_1()
+                      .min_w(72)
+                      .px(8)
+                      .py(5)
+                      .when(cIdx < block.headers.length - 1, (el) => el.border_r(1).border_color(alpha(t.border, "77")))
+                      .when(align === "center", (el) => el.text_center())
+                      .when(align === "right", (el) => el.text_right())
+                      .child(
+                        this.renderMarkdownInline(hdr.inline, t, monoFont, stop, {
+                          size: 11.5,
+                          color: t.foreground,
+                          bold: true,
+                          keyPrefix: `${block.id}-th-${cIdx}`,
+                        })
+                      );
+                  })
+                )
+            )
+            .children(
+              block.rows.map((row, rIdx) =>
+                h_flex()
+                  .w_full()
+                  .when(rIdx < block.rows.length - 1, (el) => el.border_b(1).border_color(alpha(t.border, "66")))
+                  .when(row.changed, (el) => el.bg(alpha(t.ansi2, "14")))
+                  .when(!row.changed && rIdx % 2 === 1, (el) => el.bg(t.background))
+                  .children(
+                    row.cells.map((cell, cIdx) => {
+                      const align = block.alignments[cIdx] || "left";
+                      return div()
+                        .flex_1()
+                        .min_w(72)
+                        .px(8)
+                        .py(5)
+                        .when(cIdx < row.cells.length - 1, (el) => el.border_r(1).border_color(alpha(t.border, "55")))
+                        .when(align === "center", (el) => el.text_center())
+                        .when(align === "right", (el) => el.text_right())
+                        .child(
+                          this.renderMarkdownInline(cell.inline, t, monoFont, stop, {
+                            size: 11.5,
+                            color: t.foreground,
+                            keyPrefix: `${block.id}-td-${rIdx}-${cIdx}`,
+                          })
+                        );
+                    })
+                  )
+              )
+            )
+        );
+    }
+
+    // Paragraph (default)
+    return this.renderMarkdownInline(block.inline, t, monoFont, stop, {
+      size: 12.5,
+      color: t.foreground,
+      keyPrefix: block.id,
+    });
+  }
+
+  renderMarkdownPreview(t, currentFile, activeFileComments, monoFont, codeSize, stop) {
+    const doc = this.mdDoc && this.mdDoc.file === currentFile.path ? this.mdDoc : null;
+    const allBlocks = doc?.blocks ?? [];
+    const visibleBlocks = allBlocks.slice(0, this.mdBlockLimit);
+    const hasMoreBlocks = allBlocks.length > this.mdBlockLimit;
+    const deleted = Boolean(doc?.deleted);
+
+    // Match each comment to the first visible Markdown block whose source line range contains it
+    const blockCommentsMap = new Map();
+    const matchedIds = new Set();
+    if (!deleted && activeFileComments.length > 0) {
+      for (const c of activeFileComments) {
+        if (c.kind === "-" || c.line == null) continue;
+        const targetBlock = visibleBlocks.find((b) => c.line >= b.startLine && c.line <= b.endLine);
+        if (targetBlock) {
+          matchedIds.add(c.id);
+          const list = blockCommentsMap.get(targetBlock.id) ?? [];
+          list.push(c);
+          blockCommentsMap.set(targetBlock.id, list);
+        }
+      }
+    }
+    const unmatchedComments = activeFileComments.filter((c) => !matchedIds.has(c.id));
+
+    return div()
+      .flex_1()
+      .min_h(0)
+      .relative()
+      .child(
+        v_flex()
+          .id("pr-md-scroll")
+          .absolute()
+          .inset_0()
+          .overflow_y_scroll()
+          .px(14)
+          .py(12)
+          .gap(10)
+          .when(this.diffLoading && !doc, (el) =>
+            el.child(div().text_size(11.5).text_color(t.dim).child("Loading Markdown preview…"))
+          )
+          .when(Boolean(doc?.error), (el) =>
+            el.child(
+              div()
+                .rounded(7)
+                .border_1()
+                .border_color(t.border)
+                .bg(t.surface)
+                .p(10)
+                .text_size(11.5)
+                .text_color(t.dim)
+                .child(doc.error)
+            )
+          )
+          .when(Boolean(doc && !doc.error && deleted), (el) =>
+            el.child(
+              h_flex()
+                .px(9)
+                .py(6)
+                .gap(6)
+                .items_center()
+                .rounded(6)
+                .bg(alpha(t.ansi1, "18"))
+                .border_1()
+                .border_color(alpha(t.ansi1, "44"))
+                .child(
+                  div()
+                    .flex_1()
+                    .min_w(0)
+                    .text_size(11)
+                    .text_color(t.ansi1)
+                    .child("Deleted in this branch — previewing base version")
+                )
+            )
+          )
+          .when(Boolean(doc && !doc.error && doc.truncated), (el) =>
+            el.child(
+              h_flex()
+                .px(9)
+                .py(6)
+                .gap(6)
+                .items_center()
+                .rounded(6)
+                .bg(alpha(t.blocked, "16"))
+                .border_1()
+                .border_color(alpha(t.blocked, "44"))
+                .child(
+                  div()
+                    .flex_1()
+                    .min_w(0)
+                    .text_size(11)
+                    .text_color(t.blocked)
+                    .child("Large Markdown file — preview truncated. Switch to Diff for raw hunks.")
+                )
+            )
+          )
+          .when(Boolean(doc && !doc.error && !deleted && doc.changedCount > 0), (el) =>
+            el.child(
+              h_flex()
+                .px(8)
+                .py(5)
+                .gap(7)
+                .items_center()
+                .rounded(6)
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.border)
+                .child(div().w(3).h(12).rounded(2).flex_none().bg(t.ansi2))
+                .child(
+                  div()
+                    .flex_1()
+                    .min_w(0)
+                    .truncate()
+                    .text_size(10.5)
+                    .text_color(t.muted)
+                    .child(
+                      `${doc.changedCount} changed section${doc.changedCount === 1 ? "" : "s"} highlighted`
+                    )
+                )
+                .child(
+                  div()
+                    .id("pr-md-banner-diff")
+                    .px(6)
+                    .py(1)
+                    .rounded(4)
+                    .text_size(10.5)
+                    .font_medium()
+                    .text_color(t.accent)
+                    .hover((s) => s.bg(t.hover))
+                    .cursor_pointer()
+                    .on_mouse_down("left", stop)
+                    .on_click((_e, cx) => this.setMdViewMode("diff", cx))
+                    .child("View diff")
+                )
+            )
+          )
+          .when(!this.diffLoading && unmatchedComments.length > 0, (el) =>
+            el.child(
+              v_flex()
+                .p(8)
+                .gap(6)
+                .rounded(7)
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.border)
+                .child(
+                  div()
+                    .text_size(10.5)
+                    .font_semibold()
+                    .text_color(t.muted)
+                    .child(`File comments (${unmatchedComments.length})`)
+                )
+                .children(unmatchedComments.map((c) => this.renderCommentCard(c, t, true)))
+            )
+          )
+          .when(Boolean(doc && !doc.error && allBlocks.length === 0), (el) =>
+            el.child(div().text_size(11.5).text_color(t.dim).child("Empty Markdown file."))
+          )
+          .children(
+            visibleBlocks.map((block) => {
+              const rowId = `md-${block.id}`;
+              const isDraftOpen =
+                Boolean(this.draftLine) &&
+                this.draftLine.file === currentFile.path &&
+                this.draftLine.rowId === rowId;
+              const blockComments = blockCommentsMap.get(block.id) ?? [];
+              const showChangedBar = block.changed && !deleted;
+              const canComment = !deleted && block.type !== "hr";
+
+              const blockContent = h_flex()
+                .w_full()
+                .items_start()
+                .gap(6)
+                .child(
+                  div()
+                    .flex_1()
+                    .min_w(0)
+                    .child(this.renderMarkdownBlockBody(block, t, monoFont, codeSize, stop))
+                )
+                .when(canComment, (row) =>
+                  row.child(
+                    div()
+                      .id(`pr-md-comment-${block.id}`)
+                      .size(20)
+                      .flex_none()
+                      .flex()
+                      .items_center()
+                      .justify_center()
+                      .rounded(4)
+                      .text_color(isDraftOpen || blockComments.length > 0 ? t.accent : t.dim)
+                      .opacity(isDraftOpen || blockComments.length > 0 ? 1 : showChangedBar ? 0.65 : 0.35)
+                      .hover((s) => s.opacity(1).bg(t.hover).text_color(t.accent))
+                      .cursor_pointer()
+                      .tooltip(`Comment on L${block.startLine}`)
+                      .on_mouse_down("left", stop)
+                      .on_click((_e, cx) =>
+                        this.openDraftForRow(
+                          currentFile.path,
+                          {
+                            id: rowId,
+                            newLine: block.startLine,
+                            oldLine: null,
+                            kind: block.changed ? "+" : " ",
+                            text: block.snippet || "",
+                          },
+                          cx
+                        )
+                      )
+                      .child(svg("mods/partial-github-pr/comment.svg").size(11))
+                  )
+                );
+
+              return v_flex()
+                .w_full()
+                .flex_none()
+                .gap(6)
+                .child(
+                  div()
+                    .relative()
+                    .w_full()
+                    .when(showChangedBar, (el) => el.pl(9))
+                    .when(showChangedBar, (el) =>
+                      el.child(
+                        div()
+                          .absolute()
+                          .top(2)
+                          .bottom(2)
+                          .left(0)
+                          .w(2)
+                          .rounded(1)
+                          .bg(t.ansi2)
+                      )
+                    )
+                    .child(blockContent)
+                )
+                .when(blockComments.length > 0, (wrap) =>
+                  wrap.child(
+                    v_flex()
+                      .p(6)
+                      .gap(6)
+                      .rounded(7)
+                      .bg(t.background)
+                      .border_1()
+                      .border_color(t.border)
+                      .children(blockComments.map((c) => this.renderCommentCard(c, t, true)))
+                  )
+                )
+                .when(isDraftOpen, (wrap) =>
+                  wrap.child(this.renderInlineComposer(t, `L${block.startLine}`, stop, true))
+                );
+            })
+          )
+          .when(hasMoreBlocks, (el) =>
+            el.child(
+              h_flex()
+                .py(6)
+                .justify_center()
+                .child(
+                  h_flex()
+                    .id("pr-load-more-md")
+                    .h(26)
+                    .px(12)
+                    .items_center()
+                    .rounded(6)
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.raised)
+                    .text_size(11.5)
+                    .text_color(t.foreground)
+                    .hover((s) => s.bg(t.hover))
+                    .cursor_pointer()
+                    .on_click((_e, cx) => {
+                      this.mdBlockLimit += 120;
+                      cx.notify();
+                    })
+                    .child(`Show more content (${allBlocks.length - this.mdBlockLimit} sections remaining)`)
+                )
+            )
+          )
+      )
+      .child(Scrollbar.vertical("pr-md-scroll").absolute().inset_0());
   }
 
   renderFooter(t, target, stop) {

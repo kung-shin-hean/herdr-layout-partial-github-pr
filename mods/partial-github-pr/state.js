@@ -4,6 +4,7 @@ const STORE_KEY = "partial-github-pr.reviews.v1";
 const AI_CONFIG_KEY = "partial-github-pr.ai-config.v1";
 const AI_MODELS_KEY = "partial-github-pr.ai-models.v1";
 const HIDE_IGNORED_KEY = "partial-github-pr.hide-ignored.v1";
+const MD_VIEW_KEY = "partial-github-pr.md-view.v1";
 const MAX_AI_INSTRUCTION_CHARS = 12000;
 const MAX_AI_MODEL_CHARS = 120;
 
@@ -21,6 +22,23 @@ export function saveHideIgnored(hide) {
   if (checking()) return;
   try {
     localStorage.setItem(HIDE_IGNORED_KEY, hide ? "true" : "false");
+  } catch {}
+}
+
+export function loadMdPreviewMode() {
+  try {
+    const raw = localStorage.getItem(MD_VIEW_KEY);
+    if (raw === "diff") return "diff";
+    return "preview";
+  } catch {
+    return "preview";
+  }
+}
+
+export function saveMdPreviewMode(mode) {
+  if (checking()) return;
+  try {
+    localStorage.setItem(MD_VIEW_KEY, mode === "diff" ? "diff" : "preview");
   } catch {}
 }
 
