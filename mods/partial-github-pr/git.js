@@ -348,3 +348,43 @@ export async function loadFileDiff(repo, file, on) {
     lang,
   };
 }
+
+const MAX_PREVIEW_BYTES = 400000;
+
+export async function loadFileContent(repo, file, on) {
+  if (!repo?.root || !file) {
+    return { text: "", deleted: false, truncated: false, error: "No file selected" };
+  }
+  if (file.status === "D") {
+    const ref = repo.diffRef || "HEAD";
+    const res = await git(repo.root, on, ["show", `${ref}:${file.path}`]).catch(() => null);
+    if (!res || res.code !== 0) {
+      return { text: "", deleted: true, truncated: false, error: "Cannot load deleted file from git history" };
+    }
+    if (res.stdout.includes("\0")) {
+      return { text: "", deleted: true, truncated: false, error: "Binary file · no preview available" };
+    }
+    const truncated = res.stdout.length > MAX_PREVIEW_BYTES;
+    return {
+      text: truncated ? res.stdout.slice(0, MAX_PREVIEW_BYTES) : res.stdout,
+      deleted: true,
+      truncated,
+      error: null,
+    };
+  }
+
+  const text = await readTextFile(`${repo.root}/${file.path}`, { on }).catch(() => null);
+  if (text === null) {
+    return { text: "", deleted: false, truncated: false, error: "Cannot read file for preview" };
+  }
+  if (text.includes("\0")) {
+    return { text: "", deleted: false, truncated: false, error: "Binary file · no preview available" };
+  }
+  const truncated = text.length > MAX_PREVIEW_BYTES;
+  return {
+    text: truncated ? text.slice(0, MAX_PREVIEW_BYTES) : text,
+    deleted: false,
+    truncated,
+    error: null,
+  };
+}

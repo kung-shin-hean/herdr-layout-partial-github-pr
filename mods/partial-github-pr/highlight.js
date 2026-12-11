@@ -100,6 +100,7 @@ export function detectLanguage(filePath) {
   if (ext === "json" || ext === "jsonc") return "json";
   if (["yml", "yaml", "asset", "prefab", "unity", "meta", "mat", "anim", "controller", "overridecontroller"].includes(ext)) return "yaml";
   if (["sh", "bash", "zsh"].includes(ext)) return "shell";
+  if (["md", "markdown", "mdx", "mkd", "mdown"].includes(ext)) return "markdown";
   return "plain";
 }
 
@@ -389,12 +390,88 @@ function tokenizeCode(line, lang) {
   return tokens;
 }
 
+function tokenizeMarkdown(line) {
+  const tokens = [];
+  const trimmed = line.trimStart();
+  const indent = line.slice(0, line.length - trimmed.length);
+
+  // Fenced code delimiter
+  if (/^(?:`{3,}|~{3,})/.test(trimmed)) {
+    return [{ kind: "preprocessor", text: line }];
+  }
+  // ATX Headings
+  if (/^#{1,6}(?:\s|$)/.test(trimmed)) {
+    const m = /^(#{1,6}\s*)(.*)$/.exec(trimmed);
+    if (indent) pushMerged(tokens, "plain", indent);
+    pushMerged(tokens, "keyword", m[1]);
+    pushMerged(tokens, "function", m[2]);
+    return tokens;
+  }
+  // Horizontal rule
+  if (/^(?:[-*_]\s*){3,}$/.test(trimmed)) {
+    return [{ kind: "comment", text: line }];
+  }
+  // Blockquote
+  if (trimmed.startsWith(">")) {
+    if (indent) pushMerged(tokens, "plain", indent);
+    pushMerged(tokens, "comment", trimmed);
+    return tokens;
+  }
+
+  let rest = trimmed;
+  if (indent) pushMerged(tokens, "plain", indent);
+
+  // List / task marker prefix
+  const listMatch = /^((?:[-*+]|\d+\.)\s+(?:\[[ xX]\]\s+)?)/.exec(rest);
+  if (listMatch) {
+    pushMerged(tokens, "keyword", listMatch[1]);
+    rest = rest.slice(listMatch[1].length);
+  }
+
+  // Inline scan: `code`, **bold**, [link](url)
+  let i = 0;
+  const n = rest.length;
+  while (i < n) {
+    const ch = rest[i];
+    if (ch === "`") {
+      const end = rest.indexOf("`", i + 1);
+      if (end > i) {
+        pushMerged(tokens, "string", rest.slice(i, end + 1));
+        i = end + 1;
+        continue;
+      }
+    }
+    if ((ch === "*" && rest[i + 1] === "*") || (ch === "_" && rest[i + 1] === "_")) {
+      const delim = rest.slice(i, i + 2);
+      const end = rest.indexOf(delim, i + 2);
+      if (end > i + 1) {
+        pushMerged(tokens, "attribute", rest.slice(i, end + 2));
+        i = end + 2;
+        continue;
+      }
+    }
+    if (ch === "[" || (ch === "!" && rest[i + 1] === "[")) {
+      const m = /^!?\[[^\]]*\]\([^)]*\)/.exec(rest.slice(i));
+      if (m) {
+        pushMerged(tokens, "type", m[0]);
+        i += m[0].length;
+        continue;
+      }
+    }
+    pushMerged(tokens, "plain", ch);
+    i++;
+  }
+
+  return tokens.length ? tokens : [{ kind: "plain", text: line || " " }];
+}
+
 export function tokenizeLine(line, lang) {
   if (!line || lang === "plain") {
     return [{ kind: "plain", text: line || " " }];
   }
   if (lang === "json") return tokenizeJson(line);
   if (lang === "yaml") return tokenizeYaml(line);
+  if (lang === "markdown") return tokenizeMarkdown(line);
   return tokenizeCode(line, lang);
 }
 
