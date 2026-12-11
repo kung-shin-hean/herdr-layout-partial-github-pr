@@ -17,8 +17,30 @@ import {
 } from "herdr";
 import { loadRepoPR, loadFileDiff } from "./git.js";
 import { detectLanguage, tokenColor } from "./highlight.js";
-import { reviewKey, emptyReview, loadReview, saveReview, syncBadge, formatTimeAgo } from "./state.js";
+import {
+  reviewKey,
+  emptyReview,
+  loadReview,
+  saveReview,
+  syncBadge,
+  formatTimeAgo,
+  DEFAULT_AI_INSTRUCTION,
+  loadAiConfig,
+  saveAiConfig,
+  loadCachedAgyModels,
+  saveCachedAgyModels,
+  loadHideIgnored,
+  saveHideIgnored,
+} from "./state.js";
 import { resolveTarget, buildReviewPrompt, dispatchReviewToAgent } from "./agent.js";
+import {
+  FALLBACK_AGY_MODELS,
+  groupAgyModels,
+  resolveAgySelection,
+  fetchAgyModels,
+  loadRepoReviewInstruction,
+  runAgyReview,
+} from "./ai-review.js";
 
 function hex6(color, fallback = "#888888") {
   if (typeof color !== "string" || !color.startsWith("#")) return fallback;
@@ -134,12 +156,23 @@ export default class PartialGithubPR extends View {
     this.reviewExpanded = true;
     this.basePickerOpen = false;
     this.targetPickerOpen = false;
+    this.aiPopoverOpen = false;
     this.selectedTarget = null;
 
     this.context = null;
     this.repo = null;
     this.repoKey = null;
     this.review = emptyReview();
+    this.aiConfig = loadAiConfig();
+    this.aiModels = loadCachedAgyModels() || FALLBACK_AGY_MODELS;
+    this.aiModelsLoading = false;
+    this.aiModelsFetched = false;
+    this.aiReviewing = false;
+    this.aiRunId = 0;
+    this.repoReviewInstruction = null;
+    this.repoReviewInstructionRoot = null;
+    this.aiInstructionTyping = false;
+    this.aiModelTyping = false;
     this.selectedFile = null;
     this.diffRows = [];
     this.diffLimit = INITIAL_DIFF_LIMIT;
@@ -154,6 +187,7 @@ export default class PartialGithubPR extends View {
     this.filterTyping = false;
     this.filterQuery = "";
     this.extFilter = null;
+    this.hideIgnored = loadHideIgnored();
     this.lastTargetAddress = null;
     this.lastTargetStatus = null;
     this.reactionNote = null;
@@ -216,6 +250,50 @@ export default class PartialGithubPR extends View {
     });
     this.inlineText = "";
 
+    this.aiInstructionInput = TextareaState.new({
+      placeholder: "Custom review instructions for agy…",
+      rows: 3,
+    });
+    this.aiInstructionInput.set_auto_grow(3, 6);
+    this.aiInstructionInput.set_value(this.aiConfig.instruction || "");
+    this.aiInstructionInput.on("change", (_e, cx) => {
+      this.aiConfig = {
+        ...this.aiConfig,
+        instruction: this.aiInstructionInput.value(),
+      };
+      saveAiConfig(this.aiConfig);
+      cx.notify();
+    });
+    this.aiInstructionInput.on("focus", (_e, cx) => {
+      this.aiInstructionTyping = true;
+      cx.notify();
+    });
+    this.aiInstructionInput.on("blur", (_e, cx) => {
+      this.aiInstructionTyping = false;
+      cx.notify();
+    });
+
+    this.aiModelInput = InputState.new({
+      placeholder: "Or type custom model ID…",
+    });
+    this.aiModelInput.set_value(this.aiConfig.model || "");
+    this.aiModelInput.on("change", (_e, cx) => {
+      this.aiConfig = {
+        ...this.aiConfig,
+        model: this.aiModelInput.value(),
+      };
+      saveAiConfig(this.aiConfig);
+      cx.notify();
+    });
+    this.aiModelInput.on("focus", (_e, cx) => {
+      this.aiModelTyping = true;
+      cx.notify();
+    });
+    this.aiModelInput.on("blur", (_e, cx) => {
+      this.aiModelTyping = false;
+      cx.notify();
+    });
+
     if (checking()) return;
 
     // Keyboard focus command when navigated via pane.go
@@ -227,6 +305,8 @@ export default class PartialGithubPR extends View {
           cx.notify();
         } else if (cmd === "refresh") {
           this.refresh(cx, true);
+        } else if (cmd === "ai-review") {
+          this.runAiReview(cx);
         }
       }
     });
@@ -320,6 +400,11 @@ export default class PartialGithubPR extends View {
       this.draftLine = null;
       this.basePickerOpen = false;
       this.targetPickerOpen = false;
+      this.aiPopoverOpen = false;
+      this.aiRunId++;
+      this.aiReviewing = false;
+      this.repoReviewInstruction = null;
+      this.repoReviewInstructionRoot = null;
       this.notice = null;
       this.reactionNote = null;
       this.loading = false;
@@ -376,9 +461,15 @@ export default class PartialGithubPR extends View {
         }
 
         this.watch(this.repo.root, context, cx);
-        syncBadge(this.review, this.repo.files.length);
+        if (this.repo.root && this.repo.root !== this.repoReviewInstructionRoot) {
+          this.repoReviewInstructionRoot = this.repo.root;
+          const repoInstr = await loadRepoReviewInstruction(this.repo.root, context.on);
+          if (!this.isCurrent(context)) return;
+          this.repoReviewInstruction = repoInstr;
+        }
+        const files = this.visibleBaseFiles();
+        syncBadge(this.review, files.length);
 
-        const files = this.repo.files;
         if (this.extFilter && !files.some((f) => fileExt(f.path) === this.extFilter)) {
           this.extFilter = null;
         }
@@ -433,7 +524,18 @@ export default class PartialGithubPR extends View {
     }
   }
 
+  visibleBaseFiles() {
+    const raw = this.repo?.files ?? [];
+    return this.hideIgnored ? raw.filter((f) => !f.ignored) : raw;
+  }
+
   selectFile(filePath, cx) {
+    const target = this.repo?.files?.find((f) => f.path === filePath);
+    if (target?.ignored && this.hideIgnored) {
+      this.hideIgnored = false;
+      saveHideIgnored(false);
+      syncBadge(this.review, this.visibleBaseFiles().length);
+    }
     if (this.selectedFile === filePath && this.tab === "files") return;
     this.selectedFile = filePath;
     this.tab = "files";
@@ -451,7 +553,7 @@ export default class PartialGithubPR extends View {
   }
 
   ensureSelectedInFiltered(cx) {
-    const files = this.repo?.files ?? [];
+    const files = this.visibleBaseFiles();
     const filtered = filterFiles(files, this.extFilter, this.filterQuery);
     if (!filtered.length) {
       this.selectedFile = null;
@@ -488,10 +590,22 @@ export default class PartialGithubPR extends View {
     cx.notify();
   }
 
+  toggleHideIgnored(cx) {
+    this.hideIgnored = !this.hideIgnored;
+    saveHideIgnored(this.hideIgnored);
+    const baseFiles = this.visibleBaseFiles();
+    if (this.extFilter && !baseFiles.some((f) => fileExt(f.path) === this.extFilter)) {
+      this.extFilter = null;
+    }
+    syncBadge(this.review, baseFiles.length);
+    this.ensureSelectedInFiltered(cx);
+    cx.notify();
+  }
+
   persistReview() {
     if (!this.repoKey) return;
     saveReview(this.repoKey, this.review);
-    syncBadge(this.review, this.repo?.files?.length ?? 0);
+    syncBadge(this.review, this.visibleBaseFiles().length);
   }
 
   toggleViewed(filePath, cx) {
@@ -604,6 +718,194 @@ export default class PartialGithubPR extends View {
     this.reactionNote = null;
     this.persistReview();
     cx.notify();
+  }
+
+  setAiEffort(effort, cx) {
+    const next = effort === "xhigh" ? "xhigh" : "high";
+    this.aiConfig = { ...this.aiConfig, effort: next };
+    saveAiConfig(this.aiConfig);
+    cx.notify();
+  }
+
+  setAiModel(modelKey, cx) {
+    const next = typeof modelKey === "string" ? modelKey.trim() : "";
+    this.aiConfig = { ...this.aiConfig, model: next };
+    this.aiModelInput.set_value(next);
+    saveAiConfig(this.aiConfig);
+    cx.notify();
+  }
+
+  refreshAiModels(cx, force = false) {
+    if (checking() || this.aiModelsLoading || (this.aiModelsFetched && !force)) return;
+    this.aiModelsLoading = true;
+    const on = this.context?.on ?? null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const list = await fetchAgyModels(on);
+        if (list?.length) {
+          this.aiModels = list;
+          this.aiModelsFetched = true;
+          saveCachedAgyModels(list);
+        }
+      } catch {
+        // Keep existing / fallback models silently
+      } finally {
+        this.aiModelsLoading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  resetAiInstruction(cx) {
+    this.aiConfig = { ...this.aiConfig, instruction: DEFAULT_AI_INSTRUCTION };
+    this.aiInstructionInput.set_value(DEFAULT_AI_INSTRUCTION);
+    saveAiConfig(this.aiConfig);
+    cx.notify();
+  }
+
+  cancelAiReview(cx) {
+    if (!this.aiReviewing) return;
+    this.aiRunId++;
+    this.aiReviewing = false;
+    this.notice = "AI review cancelled.";
+    this.noticeLevel = "info";
+    cx.notify();
+  }
+
+  runAiReview(cx) {
+    if (this.aiReviewing || checking()) return;
+    if (!this.repo || this.repo.error) {
+      this.notice = this.repo?.error || "Open a git repository before running AI review.";
+      this.noticeLevel = "warning";
+      cx.notify();
+      return;
+    }
+
+    const rawFiles = this.repo.files ?? [];
+    const allFiles = this.visibleBaseFiles();
+    const targetFiles = filterFiles(allFiles, this.extFilter, this.filterQuery);
+    const isFiltered = Boolean(this.extFilter || this.filterQuery.trim());
+
+    if (!targetFiles.length) {
+      this.notice = isFiltered
+        ? "No files match the active filter to review."
+        : this.hideIgnored && rawFiles.some((f) => f.ignored)
+        ? "All changed files are hidden by .gitignore. Turn off 'Hide ignored' to review them."
+        : "No changed files to review on this branch.";
+      this.noticeLevel = "warning";
+      cx.notify();
+      return;
+    }
+
+    const context = this.context;
+    const repoSnapshot = this.repo;
+    const repoKeySnapshot = this.repoKey;
+    const configSnapshot = {
+      effort: this.aiConfig.effort === "xhigh" ? "xhigh" : "high",
+      model: (this.aiModelInput.value() || "").trim(),
+      instruction: this.aiInstructionInput.value(),
+    };
+    const resolved = resolveAgySelection(configSnapshot.model, configSnapshot.effort, this.aiModels);
+    const runId = ++this.aiRunId;
+
+    this.aiReviewing = true;
+    this.aiPopoverOpen = false;
+    this.basePickerOpen = false;
+    this.targetPickerOpen = false;
+    const runTargetLabel = resolved.modelArg
+      ? `${resolved.shortLabel} · ${resolved.effortArg}`
+      : resolved.effortArg;
+    this.notice = `Running agy review (${runTargetLabel}) on ${targetFiles.length} file${
+      targetFiles.length === 1 ? "" : "s"
+    }${isFiltered ? " (filtered)" : ""}…`;
+    this.noticeLevel = "info";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const repoInstruction = await loadRepoReviewInstruction(repoSnapshot.root, context?.on);
+        const result = await runAgyReview({
+          repo: repoSnapshot,
+          targetFiles,
+          isFiltered,
+          config: configSnapshot,
+          repoInstruction,
+          models: this.aiModels,
+          on: context?.on,
+        });
+
+        if (this.aiRunId !== runId || !this.isCurrent(context) || this.repoKey !== repoKeySnapshot) {
+          return;
+        }
+
+        this.repoReviewInstruction = repoInstruction;
+
+        // Replace previous pending AI comments while keeping human comments and sent/resolved history
+        const keptComments = this.review.comments.filter(
+          (c) => !(c.source === "ai" && c.status === "pending")
+        );
+        const nextComments = [...keptComments, ...result.comments];
+
+        const aiReviewEntry = {
+          id: `ai-rev-${Date.now()}`,
+          verdict: "ai_review",
+          summary: result.summary,
+          commentCount: result.comments.length,
+          effort: result.effort,
+          model: result.model,
+          usedRepoInstruction: result.usedRepoInstruction,
+          fileCount: result.fileCount,
+          agentAddress: null,
+          agentName: "agy",
+          createdAt: Date.now(),
+        };
+
+        this.review = {
+          ...this.review,
+          comments: nextComments,
+          reviews: [aiReviewEntry, ...this.review.reviews],
+        };
+
+        if (!this.reviewInput.value().trim() && result.summary) {
+          this.reviewInput.set_value(result.summary);
+          this.reviewText = result.summary;
+        }
+
+        this.persistReview();
+
+        const countText =
+          result.comments.length > 0
+            ? `${result.comments.length} inline comment${result.comments.length === 1 ? "" : "s"} queued`
+            : "no inline issues found";
+        const modelInfo = result.model ? `${result.modelLabel || result.model} · ` : "";
+        const body = `agy (${modelInfo}${result.effort}${
+          result.usedRepoInstruction ? " + REVIEW.md" : ""
+        }): ${countText}.`;
+        this.notice = `AI Review complete · ${body}`;
+        this.noticeLevel = "success";
+        notify({
+          title: "AI Review complete",
+          body,
+          level: "success",
+        });
+      } catch (err) {
+        if (this.aiRunId !== runId || !this.isCurrent(context)) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        this.notice = `AI review failed: ${msg}`;
+        this.noticeLevel = "error";
+        notify({
+          title: "AI Review failed",
+          body: msg,
+          level: "error",
+        });
+      } finally {
+        if (this.aiRunId === runId) {
+          this.aiReviewing = false;
+        }
+        cx.notify();
+      }
+    });
   }
 
   submitReview(verdict, cx) {
@@ -758,7 +1060,9 @@ export default class PartialGithubPR extends View {
 
   renderHeader(t, stop) {
     const repo = this.repo;
-    const files = repo?.files ?? [];
+    const files = this.visibleBaseFiles();
+    const filteredFiles = filterFiles(files, this.extFilter, this.filterQuery);
+    const isFiltered = Boolean(this.extFilter || this.filterQuery.trim());
     const totalAdd = files.reduce((n, f) => n + (f.add || 0), 0);
     const totalDel = files.reduce((n, f) => n + (f.del || 0), 0);
     const branchLabel = repo?.effectiveMode === "worktree"
@@ -768,6 +1072,12 @@ export default class PartialGithubPR extends View {
       this.review.status !== "open" ||
       this.review.comments.length > 0 ||
       this.review.reviews.length > 0;
+    const modelFamilies = groupAgyModels(this.aiModels);
+    const resolvedAi = resolveAgySelection(this.aiConfig.model, this.aiConfig.effort, this.aiModels);
+    const effort = resolvedAi.effortArg;
+    const effortLabel = effort === "xhigh" ? "XHigh" : "High";
+    const instructionChanged = (this.aiConfig.instruction || "") !== DEFAULT_AI_INSTRUCTION;
+    const runTooltipModel = resolvedAi.modelArg ? `--model ${resolvedAi.modelArg} ` : "";
 
     return v_flex()
       .flex_none()
@@ -791,6 +1101,81 @@ export default class PartialGithubPR extends View {
               .font_semibold()
               .text_color(t.foreground)
               .child(repo?.title || (this.loading ? "Loading pull request…" : "Partial GitHub PR"))
+          )
+          // Split AI Review button (agy + model + high/xhigh + custom instruction)
+          .child(
+            h_flex()
+              .flex_none()
+              .items_center()
+              .child(
+                h_flex()
+                  .id("pr-ai-review-run")
+                  .h(22)
+                  .px(7)
+                  .gap(4)
+                  .items_center()
+                  .rounded_l(5)
+                  .border_1()
+                  .border_color(alpha(t.accent, this.aiReviewing ? "77" : "55"))
+                  .bg(alpha(t.accent, this.aiReviewing ? "2a" : "1c"))
+                  .text_size(11)
+                  .font_semibold()
+                  .text_color(t.accent)
+                  .when(!this.aiReviewing, (btn) =>
+                    btn.hover((s) => s.bg(alpha(t.accent, "2e"))).cursor_pointer()
+                  )
+                  .tooltip(
+                    this.aiReviewing
+                      ? `agy review (${resolvedAi.buttonLabel}) in progress…`
+                      : `Run agy review (${runTooltipModel}--effort ${effort}) on ${
+                          isFiltered ? `${filteredFiles.length} filtered` : `${files.length}`
+                        } file${(isFiltered ? filteredFiles.length : files.length) === 1 ? "" : "s"}`
+                  )
+                  .on_mouse_down("left", stop)
+                  .on_click((_e, cx) => {
+                    if (this.aiReviewing) {
+                      this.aiPopoverOpen = !this.aiPopoverOpen;
+                      cx.notify();
+                    } else {
+                      this.runAiReview(cx);
+                    }
+                  })
+                  .child(
+                    this.aiReviewing
+                      ? svg("mods/workspace-chrome/spinner.svg").size(11).text_color(t.accent).spin(900)
+                      : svg("mods/partial-github-pr/sparkle.svg").size(11).text_color(t.accent)
+                  )
+                  .child(this.aiReviewing ? "Reviewing…" : resolvedAi.buttonLabel)
+              )
+              .child(
+                h_flex()
+                  .id("pr-ai-review-config")
+                  .h(22)
+                  .w(20)
+                  .items_center()
+                  .justify_center()
+                  .rounded_r(5)
+                  .border_y(1)
+                  .border_r(1)
+                  .border_color(alpha(t.accent, "55"))
+                  .bg(this.aiPopoverOpen ? alpha(t.accent, "34") : alpha(t.accent, "14"))
+                  .text_color(t.accent)
+                  .hover((s) => s.bg(alpha(t.accent, "2c")))
+                  .cursor_pointer()
+                  .tooltip("Configure agy review (model, High/XHigh, custom instruction)")
+                  .on_mouse_down("left", stop)
+                  .on_click((_e, cx) => {
+                    this.aiPopoverOpen = !this.aiPopoverOpen;
+                    this.basePickerOpen = false;
+                    this.targetPickerOpen = false;
+                    if (this.aiPopoverOpen && !this.aiModelsFetched) {
+                      this.refreshAiModels(cx, false);
+                    } else {
+                      cx.notify();
+                    }
+                  })
+                  .child(svg("mods/partial-github-pr/chevron-down.svg").size(10))
+              )
           )
           .when(hasState, (el) =>
             el.child(
@@ -863,6 +1248,7 @@ export default class PartialGithubPR extends View {
                 .on_click((_e, cx) => {
                   this.basePickerOpen = !this.basePickerOpen;
                   this.targetPickerOpen = false;
+                  this.aiPopoverOpen = false;
                   cx.notify();
                 })
                 .child(div().min_w(0).truncate().child(branchLabel))
@@ -875,6 +1261,338 @@ export default class PartialGithubPR extends View {
               .child(div().flex_none().text_size(11).font_medium().text_color(t.ansi2).child(`+${totalAdd}`))
               .child(div().flex_none().text_size(11).font_medium().text_color(t.ansi1).child(`−${totalDel}`))
           )
+      )
+      // Optional inline AI Review config popover
+      .when(this.aiPopoverOpen, (el) =>
+        el.child(
+          v_flex()
+            .mt(2)
+            .p(9)
+            .gap(7)
+            .rounded(8)
+            .bg(t.surface)
+            .border_1()
+            .border_color(alpha(t.accent, "55"))
+            .on_mouse_down("left", stop)
+            // Popover header row
+            .child(
+              h_flex()
+                .gap(6)
+                .items_center()
+                .child(svg("mods/partial-github-pr/sparkle.svg").size(12).text_color(t.accent))
+                .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("agy Review"))
+                .child(
+                  div()
+                    .px(5)
+                    .py(1)
+                    .rounded(4)
+                    .bg(isFiltered ? alpha(t.accent, "20") : t.raised)
+                    .text_size(10)
+                    .text_color(isFiltered ? t.accent : t.muted)
+                    .child(
+                      isFiltered
+                        ? `Filtered: ${filteredFiles.length}/${files.length} files`
+                        : `${files.length} file${files.length === 1 ? "" : "s"}`
+                    )
+                )
+                .child(div().flex_1())
+                .child(
+                  div()
+                    .id("pr-ai-popover-close")
+                    .size(18)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(4)
+                    .text_color(t.dim)
+                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                    .cursor_pointer()
+                    .on_click((_e, cx) => {
+                      this.aiPopoverOpen = false;
+                      cx.notify();
+                    })
+                    .child(svg("mods/partial-github-pr/x.svg").size(10))
+                )
+            )
+            // Model selector chips (Default + live agy models: Neon, Carbon, Hydrogen, Opus, Sonnet, Orchestrator…)
+            .child(
+              v_flex()
+                .gap(5)
+                .child(
+                  h_flex()
+                    .gap(6)
+                    .items_center()
+                    .child(div().text_size(11).text_color(t.dim).child("Model:"))
+                    .child(
+                      div()
+                        .flex_1()
+                        .min_w(0)
+                        .truncate()
+                        .font_family(settings().font_family ?? "JetBrains Mono")
+                        .text_size(10)
+                        .text_color(t.muted)
+                        .child(resolvedAi.modelArg || "agy default")
+                    )
+                    .child(
+                      div()
+                        .id("pr-ai-models-refresh")
+                        .size(18)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(4)
+                        .text_color(t.dim)
+                        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                        .cursor_pointer()
+                        .tooltip("Refresh available models from agy")
+                        .on_click((_e, cx) => this.refreshAiModels(cx, true))
+                        .child(
+                          this.aiModelsLoading
+                            ? svg("mods/workspace-chrome/spinner.svg").size(10).text_color(t.working).spin(900)
+                            : svg("mods/partial-github-pr/refresh.svg").size(10)
+                        )
+                    )
+                )
+                .child(
+                  h_flex()
+                    .gap(4)
+                    .flex_wrap()
+                    .items_center()
+                    .child(
+                      h_flex()
+                        .id("pr-ai-model-default")
+                        .h(21)
+                        .px(7)
+                        .items_center()
+                        .rounded(5)
+                        .border_1()
+                        .border_color(resolvedAi.familyKey === "" ? t.accent : t.border)
+                        .bg(resolvedAi.familyKey === "" ? alpha(t.accent, "22") : t.raised)
+                        .text_size(10.5)
+                        .when(resolvedAi.familyKey === "", (c) => c.font_semibold().text_color(t.foreground))
+                        .when(resolvedAi.familyKey !== "", (c) =>
+                          c.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+                        )
+                        .cursor_pointer()
+                        .tooltip("Use agy default model")
+                        .on_click((_e, cx) => this.setAiModel("", cx))
+                        .child("Default")
+                    )
+                    .children(
+                      modelFamilies.map((fam) => {
+                        const active = resolvedAi.familyKey === fam.key;
+                        return h_flex()
+                          .id(`pr-ai-model-${fam.key}`)
+                          .h(21)
+                          .px(7)
+                          .items_center()
+                          .rounded(5)
+                          .border_1()
+                          .border_color(active ? t.accent : t.border)
+                          .bg(active ? alpha(t.accent, "22") : t.raised)
+                          .text_size(10.5)
+                          .when(active, (c) => c.font_semibold().text_color(t.foreground))
+                          .when(!active, (c) =>
+                            c.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+                          )
+                          .cursor_pointer()
+                          .tooltip(fam.displayName)
+                          .on_click((_e, cx) => this.setAiModel(fam.key, cx))
+                          .child(fam.shortLabel);
+                      })
+                    )
+                )
+                .child(
+                  h_flex()
+                    .h(24)
+                    .px(7)
+                    .items_center()
+                    .rounded(6)
+                    .border_1()
+                    .border_color(this.aiModelTyping ? t.accent : t.input)
+                    .bg(t.background)
+                    .child(
+                      Input.new(this.aiModelInput)
+                        .flex_1()
+                        .min_w(0)
+                        .h_full()
+                        .text_size(11)
+                        .text_color(t.foreground)
+                    )
+                )
+            )
+            // Effort toggle row
+            .child(
+              h_flex()
+                .gap(6)
+                .items_center()
+                .child(div().text_size(11).text_color(t.dim).child("Effort:"))
+                .child(
+                  h_flex()
+                    .id("pr-ai-effort-high")
+                    .h(22)
+                    .px(8)
+                    .items_center()
+                    .rounded(5)
+                    .border_1()
+                    .border_color(effort === "high" ? t.accent : t.border)
+                    .bg(effort === "high" ? alpha(t.accent, "22") : t.raised)
+                    .text_size(11)
+                    .when(effort === "high", (c) => c.font_semibold().text_color(t.foreground))
+                    .when(effort !== "high", (c) => c.text_color(t.muted).hover((s) => s.bg(t.hover)))
+                    .cursor_pointer()
+                    .on_click((_e, cx) => this.setAiEffort("high", cx))
+                    .child("High")
+                )
+                .child(
+                  h_flex()
+                    .id("pr-ai-effort-xhigh")
+                    .h(22)
+                    .px(8)
+                    .items_center()
+                    .rounded(5)
+                    .border_1()
+                    .border_color(
+                      resolvedAi.supportsXHigh && effort === "xhigh" ? t.accent : t.border
+                    )
+                    .bg(
+                      resolvedAi.supportsXHigh && effort === "xhigh"
+                        ? alpha(t.accent, "22")
+                        : t.raised
+                    )
+                    .text_size(11)
+                    .when(resolvedAi.supportsXHigh && effort === "xhigh", (c) =>
+                      c.font_semibold().text_color(t.foreground)
+                    )
+                    .when(resolvedAi.supportsXHigh && effort !== "xhigh", (c) =>
+                      c.text_color(t.muted).hover((s) => s.bg(t.hover)).cursor_pointer()
+                    )
+                    .when(!resolvedAi.supportsXHigh, (c) =>
+                      c
+                        .opacity(0.45)
+                        .text_color(t.dim)
+                        .tooltip(`${resolvedAi.displayName} supports up to High`)
+                    )
+                    .when(resolvedAi.supportsXHigh, (c) =>
+                      c.on_click((_e, cx) => this.setAiEffort("xhigh", cx))
+                    )
+                    .child("XHigh")
+                )
+                .child(div().flex_1())
+                .when(Boolean(this.repoReviewInstruction), (row) =>
+                  row.child(
+                    div()
+                      .px(5)
+                      .py(1)
+                      .rounded(4)
+                      .bg(alpha(t.ansi2, "20"))
+                      .border_1()
+                      .border_color(alpha(t.ansi2, "44"))
+                      .text_size(10)
+                      .font_medium()
+                      .text_color(t.ansi2)
+                      .tooltip("Repository REVIEW.md detected and will be included with your custom instructions")
+                      .child("+ REVIEW.md")
+                  )
+                )
+            )
+            // Custom instruction textarea
+            .child(
+              v_flex()
+                .gap(4)
+                .child(
+                  h_flex()
+                    .items_center()
+                    .gap(6)
+                    .child(div().text_size(11).text_color(t.dim).child("Custom instruction (saved globally)"))
+                    .child(div().flex_1())
+                    .when(instructionChanged, (row) =>
+                      row.child(
+                        div()
+                          .id("pr-ai-instruction-reset")
+                          .px(5)
+                          .py(1)
+                          .rounded(4)
+                          .text_size(10)
+                          .text_color(t.muted)
+                          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                          .cursor_pointer()
+                          .on_click((_e, cx) => this.resetAiInstruction(cx))
+                          .child("Reset default")
+                      )
+                    )
+                )
+                .child(
+                  div()
+                    .rounded(7)
+                    .border_1()
+                    .border_color(this.aiInstructionTyping ? t.accent : t.input)
+                    .bg(t.background)
+                    .p(6)
+                    .child(
+                      Textarea.new(this.aiInstructionInput)
+                        .w_full()
+                        .text_size(11.5)
+                        .text_color(t.foreground)
+                    )
+                )
+            )
+            // Footer actions
+            .child(
+              h_flex()
+                .gap(6)
+                .items_center()
+                .child(
+                  div()
+                    .flex_1()
+                    .min_w(0)
+                    .truncate()
+                    .text_size(10)
+                    .text_color(t.dim)
+                    .child("--mode plan · read-only · queues Pending comments")
+                )
+                .when(this.aiReviewing, (row) =>
+                  row.child(
+                    h_flex()
+                      .id("pr-ai-review-cancel")
+                      .h(26)
+                      .px(10)
+                      .items_center()
+                      .rounded(6)
+                      .border_1()
+                      .border_color(alpha(t.ansi1, "55"))
+                      .bg(alpha(t.ansi1, "18"))
+                      .text_size(11)
+                      .font_semibold()
+                      .text_color(t.ansi1)
+                      .hover((s) => s.bg(alpha(t.ansi1, "28")))
+                      .cursor_pointer()
+                      .on_click((_e, cx) => this.cancelAiReview(cx))
+                      .child("Cancel")
+                  )
+                )
+                .when(!this.aiReviewing, (row) =>
+                  row.child(
+                    h_flex()
+                      .id("pr-ai-review-popover-run")
+                      .h(26)
+                      .px(10)
+                      .gap(5)
+                      .items_center()
+                      .rounded(6)
+                      .bg(t.accent)
+                      .text_size(11)
+                      .font_semibold()
+                      .text_color(inkOn(t.accent))
+                      .hover((s) => s.opacity(0.9))
+                      .cursor_pointer()
+                      .on_click((_e, cx) => this.runAiReview(cx))
+                      .child(svg("mods/partial-github-pr/sparkle.svg").size(11))
+                      .child(`Run ${resolvedAi.shortLabel === "Default" ? effortLabel : resolvedAi.buttonLabel}`)
+                  )
+                )
+            )
+        )
       )
       // Optional inline base/mode picker
       .when(this.basePickerOpen && Boolean(repo && !repo.error), (el) =>
@@ -1060,6 +1778,7 @@ export default class PartialGithubPR extends View {
                     .on_click((_e, cx) => {
                       this.targetPickerOpen = !this.targetPickerOpen;
                       this.basePickerOpen = false;
+                      this.aiPopoverOpen = false;
                       cx.notify();
                     })
                     .child("Switch")
@@ -1119,7 +1838,8 @@ export default class PartialGithubPR extends View {
   }
 
   renderTabs(t, stop) {
-    const filesCount = this.repo?.files?.length ?? 0;
+    const rawFilesCount = this.repo?.files?.length ?? 0;
+    const filesCount = this.visibleBaseFiles().length;
     const timelineCount = this.review.reviews.length + this.review.comments.length;
     const pendingCount = this.review.comments.filter((c) => c.status === "pending").length;
 
@@ -1185,7 +1905,7 @@ export default class PartialGithubPR extends View {
       .child(tabItem("conversation", "Conversation", "mods/partial-github-pr/comment.svg", timelineCount))
       .child(tabItem("files", "Files changed", "mods/partial-github-pr/file.svg", filesCount, pendingCount))
       .child(div().flex_1())
-      .when(this.tab === "files" && filesCount > 0, (el) =>
+      .when(this.tab === "files" && rawFilesCount > 0, (el) =>
         el.child(
           h_flex()
             .id("pr-toggle-files")
@@ -1221,6 +1941,15 @@ export default class PartialGithubPR extends View {
       c.status === "resolved" ? t.ansi2 : c.status === "sent" ? t.accent : t.blocked;
     const statusLabel =
       c.status === "resolved" ? "Resolved" : c.status === "sent" ? "Sent" : "Pending";
+    const isAi = c.source === "ai";
+    const severityColor =
+      c.severity === "bug"
+        ? t.ansi1
+        : c.severity === "warning"
+        ? t.blocked
+        : c.severity === "nit"
+        ? t.dim
+        : t.accent;
 
     return v_flex()
       .id(`comment-card-${c.id}`)
@@ -1259,6 +1988,35 @@ export default class PartialGithubPR extends View {
                 .font_medium()
                 .text_color(t.muted)
                 .child(`Line ${lineLabel}`)
+            )
+          )
+          .when(isAi, (el) =>
+            el.child(
+              h_flex()
+                .px(5)
+                .py(1)
+                .gap(3)
+                .items_center()
+                .rounded(4)
+                .bg(alpha(t.accent, "1e"))
+                .text_size(10)
+                .font_semibold()
+                .text_color(t.accent)
+                .child(svg("mods/partial-github-pr/sparkle.svg").size(9))
+                .child("agy")
+            )
+          )
+          .when(Boolean(c.severity), (el) =>
+            el.child(
+              div()
+                .px(5)
+                .py(1)
+                .rounded(4)
+                .bg(alpha(severityColor, "20"))
+                .text_size(10)
+                .font_medium()
+                .text_color(severityColor)
+                .child(c.severity)
             )
           )
           .child(
@@ -1322,7 +2080,7 @@ export default class PartialGithubPR extends View {
 
   renderConversationTab(t) {
     const repo = this.repo;
-    const files = repo?.files ?? [];
+    const files = this.visibleBaseFiles();
     const commits = repo?.commits ?? [];
     const comments = this.review.comments;
     const reviews = this.review.reviews;
@@ -1441,9 +2199,23 @@ export default class PartialGithubPR extends View {
               )
               .children(
                 reviews.map((rev) => {
+                  const isAiReview = rev.verdict === "ai_review";
                   const isCreatePr = rev.verdict === "create_pr" || rev.verdict === "approve";
-                  const badgeColor = isCreatePr ? t.ansi2 : t.accent;
-                  const badgeLabel = isCreatePr ? "Create PR" : "Submitted";
+                  const badgeColor = isAiReview ? t.ansi5 : isCreatePr ? t.ansi2 : t.accent;
+                  const badgeLabel = isAiReview
+                    ? "AI Review"
+                    : isCreatePr
+                    ? "Create PR"
+                    : "Submitted";
+                  const aiMeta = isAiReview
+                    ? [
+                        `agy · ${rev.effort || "high"}`,
+                        rev.model ? rev.model : null,
+                        rev.usedRepoInstruction ? "REVIEW.md" : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")
+                    : null;
                   return v_flex()
                     .rounded(8)
                     .border_1()
@@ -1456,17 +2228,32 @@ export default class PartialGithubPR extends View {
                         .gap(6)
                         .items_center()
                         .child(
-                          div()
+                          h_flex()
                             .px(6)
                             .py(1)
+                            .gap(4)
+                            .items_center()
                             .rounded(5)
                             .bg(alpha(badgeColor, "22"))
                             .text_size(10.5)
                             .font_semibold()
                             .text_color(badgeColor)
+                            .when(isAiReview, (el) =>
+                              el.child(svg("mods/partial-github-pr/sparkle.svg").size(10))
+                            )
                             .child(badgeLabel)
                         )
-                        .when(Boolean(rev.agentAddress), (r) =>
+                        .when(Boolean(aiMeta), (r) =>
+                          r.child(
+                            div()
+                              .min_w(0)
+                              .truncate()
+                              .text_size(10.5)
+                              .text_color(t.dim)
+                              .child(aiMeta)
+                          )
+                        )
+                        .when(!isAiReview && Boolean(rev.agentAddress), (r) =>
                           r.child(
                             div()
                               .text_size(10.5)
@@ -1480,7 +2267,25 @@ export default class PartialGithubPR extends View {
                     .when(Boolean(rev.summary), (r) =>
                       r.child(div().text_size(12).text_color(t.foreground).child(rev.summary))
                     )
-                    .when(rev.commentCount > 0, (r) =>
+                    .when(isAiReview, (r) =>
+                      r.child(
+                        div()
+                          .text_size(11)
+                          .text_color(t.muted)
+                          .child(
+                            rev.commentCount > 0
+                              ? `Queued ${rev.commentCount} inline comment${
+                                  rev.commentCount === 1 ? "" : "s"
+                                } across ${rev.fileCount || 1} reviewed file${
+                                  (rev.fileCount || 1) === 1 ? "" : "s"
+                                }.`
+                              : `Reviewed ${rev.fileCount || 1} file${
+                                  (rev.fileCount || 1) === 1 ? "" : "s"
+                                } — no inline issues found.`
+                          )
+                      )
+                    )
+                    .when(!isAiReview && rev.commentCount > 0, (r) =>
                       r.child(
                         div()
                           .text_size(11)
@@ -1497,11 +2302,13 @@ export default class PartialGithubPR extends View {
 
   renderFilesTab(t, stop) {
     const repo = this.repo;
-    const allFiles = repo?.files ?? [];
+    const rawFiles = repo?.files ?? [];
+    const ignoredCount = rawFiles.filter((f) => f.ignored).length;
+    const allFiles = this.visibleBaseFiles();
     const monoFont = settings().font_family ?? "JetBrains Mono";
     const codeSize = Math.max(11, Math.min(13, (settings().font_size ?? 13) - 1));
 
-    if (!allFiles.length) {
+    if (!rawFiles.length) {
       return div()
         .flex_1()
         .p(16)
@@ -1519,6 +2326,14 @@ export default class PartialGithubPR extends View {
     const chips = extensionChips(allFiles);
     const files = filterFiles(allFiles, this.extFilter, this.filterQuery);
     const isFiltered = Boolean(this.extFilter || this.filterQuery.trim());
+    const allHiddenByIgnore = rawFiles.length > 0 && allFiles.length === 0 && this.hideIgnored;
+    const hideIgnoredTooltip = this.hideIgnored
+      ? ignoredCount > 0
+        ? `Hiding ${ignoredCount} gitignored file${ignoredCount === 1 ? "" : "s"} — click to show`
+        : "Hiding files matched by .gitignore (none in this diff) — click to show"
+      : ignoredCount > 0
+      ? `Showing ${ignoredCount} gitignored file${ignoredCount === 1 ? "" : "s"} — click to hide`
+      : "Showing files matched by .gitignore — click to hide";
     const currentFile = files.find((f) => f.path === this.selectedFile) ?? null;
     const fileComments = (path) => this.review.comments.filter((c) => c.file === path);
     const activeFileComments = currentFile ? fileComments(currentFile.path) : [];
@@ -1526,6 +2341,21 @@ export default class PartialGithubPR extends View {
     const hasMore = this.diffRows.length > this.diffLimit;
     const isViewed = Boolean(currentFile && this.review.viewedFiles?.[currentFile.path]);
     const currentLang = currentFile ? langLabel(detectLanguage(currentFile.path)) : null;
+
+    // Surface any comments for this file whose line is outside the currently displayed diff rows
+    const matchedCommentIds = new Set();
+    if (currentFile && activeFileComments.length > 0) {
+      for (const row of visibleRows) {
+        for (const c of activeFileComments) {
+          if (row.kind === "-" && c.kind === "-" && c.oldLine === row.oldLine) {
+            matchedCommentIds.add(c.id);
+          } else if (row.kind !== "-" && row.newLine != null && c.line === row.newLine && c.kind !== "-") {
+            matchedCommentIds.add(c.id);
+          }
+        }
+      }
+    }
+    const unmatchedFileComments = activeFileComments.filter((c) => !matchedCommentIds.has(c.id));
 
     return v_flex()
       .flex_1()
@@ -1588,6 +2418,52 @@ export default class PartialGithubPR extends View {
                             cx.notify();
                           })
                           .child(svg("mods/partial-github-pr/x.svg").size(10))
+                      )
+                    )
+                )
+                .child(
+                  h_flex()
+                    .id("pr-toggle-hide-ignored")
+                    .h(26)
+                    .px(7)
+                    .gap(4)
+                    .flex_none()
+                    .items_center()
+                    .rounded(6)
+                    .border_1()
+                    .border_color(this.hideIgnored ? alpha(t.accent, "66") : t.border)
+                    .bg(this.hideIgnored ? alpha(t.accent, "1c") : t.raised)
+                    .text_size(10.5)
+                    .when(this.hideIgnored, (btn) =>
+                      btn
+                        .font_semibold()
+                        .text_color(t.foreground)
+                        .hover((s) => s.bg(alpha(t.accent, "2a")))
+                    )
+                    .when(!this.hideIgnored, (btn) =>
+                      btn.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+                    )
+                    .cursor_pointer()
+                    .tooltip(hideIgnoredTooltip)
+                    .on_mouse_down("left", stop)
+                    .on_click((_e, cx) => this.toggleHideIgnored(cx))
+                    .when(this.hideIgnored, (btn) =>
+                      btn.child(svg("mods/partial-github-pr/check.svg").size(10).text_color(t.accent))
+                    )
+                    .child("Hide ignored")
+                    .when(ignoredCount > 0, (btn) =>
+                      btn.child(
+                        div()
+                          .h(15)
+                          .px(4)
+                          .rounded(7)
+                          .flex()
+                          .items_center()
+                          .bg(this.hideIgnored ? alpha(t.accent, "28") : t.background)
+                          .text_size(9.5)
+                          .font_semibold()
+                          .text_color(this.hideIgnored ? t.accent : t.dim)
+                          .child(String(ignoredCount))
                       )
                     )
                 )
@@ -1683,11 +2559,20 @@ export default class PartialGithubPR extends View {
                       .px(8)
                       .gap(8)
                       .items_center()
-                      .child(div().text_size(11.5).text_color(t.dim).child("No files match the current filter."))
+                      .child(
+                        div()
+                          .text_size(11.5)
+                          .text_color(t.dim)
+                          .child(
+                            allHiddenByIgnore
+                              ? `All ${ignoredCount} changed file${ignoredCount === 1 ? "" : "s"} match .gitignore.`
+                              : "No files match the current filter."
+                          )
+                      )
                       .child(div().flex_1())
                       .child(
                         h_flex()
-                          .id("pr-clear-filters-btn")
+                          .id(allHiddenByIgnore ? "pr-show-ignored-btn" : "pr-clear-filters-btn")
                           .h(22)
                           .px(8)
                           .items_center()
@@ -1699,8 +2584,10 @@ export default class PartialGithubPR extends View {
                           .text_color(t.foreground)
                           .hover((s) => s.bg(t.hover))
                           .cursor_pointer()
-                          .on_click((_e, cx) => this.clearFileFilters(cx))
-                          .child("Clear filter")
+                          .on_click((_e, cx) =>
+                            allHiddenByIgnore ? this.toggleHideIgnored(cx) : this.clearFileFilters(cx)
+                          )
+                          .child(allHiddenByIgnore ? "Show ignored" : "Clear filter")
                       )
                   )
                 )
@@ -1748,6 +2635,24 @@ export default class PartialGithubPR extends View {
                               .text_color(viewed ? t.dim : t.foreground)
                               .child(name)
                           )
+                      )
+                      .when(Boolean(f.ignored), (row) =>
+                        row.child(
+                          div()
+                            .h(15)
+                            .px(4)
+                            .flex_none()
+                            .rounded(4)
+                            .flex()
+                            .items_center()
+                            .bg(t.raised)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_size(9)
+                            .text_color(t.dim)
+                            .tooltip("Matches .gitignore rules")
+                            .child("ignored")
+                        )
                       )
                       .when(count > 0, (row) =>
                         row.child(
@@ -1874,6 +2779,27 @@ export default class PartialGithubPR extends View {
               .pb(12)
               .when(this.diffLoading, (el) =>
                 el.child(div().p(12).text_size(11.5).text_color(t.dim).child("Loading file diff…"))
+              )
+              .when(!this.diffLoading && unmatchedFileComments.length > 0, (el) =>
+                el.child(
+                  v_flex()
+                    .px(10)
+                    .py(8)
+                    .gap(6)
+                    .bg(t.background)
+                    .border_b(1)
+                    .border_color(t.border)
+                    .child(
+                      div()
+                        .text_size(10.5)
+                        .font_semibold()
+                        .text_color(t.muted)
+                        .child(
+                          `File comments (${unmatchedFileComments.length})`
+                        )
+                    )
+                    .children(unmatchedFileComments.map((c) => this.renderCommentCard(c, t, true)))
+                )
               )
               .children(
                 visibleRows.map((row) => {
@@ -2323,13 +3249,22 @@ export default class PartialGithubPR extends View {
             this.filterInput.blur();
             this.handle.focus();
             cx.stop_propagation();
+          } else if (this.aiInstructionTyping) {
+            this.aiInstructionInput.blur();
+            this.handle.focus();
+            cx.stop_propagation();
+          } else if (this.aiModelTyping) {
+            this.aiModelInput.blur();
+            this.handle.focus();
+            cx.stop_propagation();
           } else if (this.reviewTyping) {
             this.reviewInput.blur();
             this.handle.focus();
             cx.stop_propagation();
-          } else if (this.basePickerOpen || this.targetPickerOpen) {
+          } else if (this.basePickerOpen || this.targetPickerOpen || this.aiPopoverOpen) {
             this.basePickerOpen = false;
             this.targetPickerOpen = false;
+            this.aiPopoverOpen = false;
             cx.stop_propagation();
             cx.notify();
           }

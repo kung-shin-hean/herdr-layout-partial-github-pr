@@ -20,6 +20,47 @@ function git(root, on, args) {
   return exec("git", [...READ, ...args], { cwd: root, on });
 }
 
+function unquoteGitPath(line) {
+  if (line.length >= 2 && line.startsWith('"') && line.endsWith('"')) {
+    return line.slice(1, -1).replace(/\\(["\\tnr])/g, (_, ch) => {
+      if (ch === "t") return "\t";
+      if (ch === "n") return "\n";
+      if (ch === "r") return "\r";
+      return ch;
+    });
+  }
+  return line;
+}
+
+const CHECK_IGNORE_CHUNK = 200;
+const MAX_CHECK_IGNORE_PATHS = 2000;
+
+async function findIgnoredPaths(root, on, paths) {
+  const ignored = new Set();
+  if (!paths.length) return ignored;
+  const target = paths.slice(0, MAX_CHECK_IGNORE_PATHS);
+  const chunks = [];
+  for (let i = 0; i < target.length; i += CHECK_IGNORE_CHUNK) {
+    chunks.push(target.slice(i, i + CHECK_IGNORE_CHUNK));
+  }
+  const results = await Promise.all(
+    chunks.map((chunk) =>
+      git(root, on, ["-c", "core.quotePath=false", "check-ignore", "--no-index", "--", ...chunk]).catch(
+        () => null
+      )
+    )
+  );
+  for (const res of results) {
+    if (!res || res.code !== 0 || !res.stdout) continue;
+    for (const raw of res.stdout.split("\n")) {
+      const line = raw.replace(/\r$/, "");
+      if (!line) continue;
+      ignored.add(unquoteGitPath(line));
+    }
+  }
+  return ignored;
+}
+
 export function humanizeTitle(branch, repoName, commits, isWorktreeOnly) {
   if (commits.length > 0 && commits[0].subject) {
     return commits[0].subject;
@@ -193,8 +234,25 @@ export async function loadRepoPR(cwd, on, { baseOverride, modeOverride } = {}) {
   }
 
   const allFiles = Array.from(filesMap.values()).sort((a, b) => a.path.localeCompare(b.path));
+  const ignoredSet = await findIgnoredPaths(
+    root,
+    on,
+    allFiles.map((f) => f.path)
+  );
+  for (const f of allFiles) {
+    f.ignored = ignoredSet.has(f.path);
+  }
   const limited = allFiles.length > 500;
-  const files = allFiles.slice(0, 500);
+  let files;
+  if (limited) {
+    const nonIgnored = allFiles.filter((f) => !f.ignored);
+    const ignored = allFiles.filter((f) => f.ignored);
+    files = [...nonIgnored.slice(0, 500), ...ignored.slice(0, Math.max(0, 500 - nonIgnored.length))].sort(
+      (a, b) => a.path.localeCompare(b.path)
+    );
+  } else {
+    files = allFiles;
+  }
 
   return {
     root,

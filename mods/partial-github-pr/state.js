@@ -1,6 +1,112 @@
 import { checking, shared, setShared } from "herdr";
 
 const STORE_KEY = "partial-github-pr.reviews.v1";
+const AI_CONFIG_KEY = "partial-github-pr.ai-config.v1";
+const AI_MODELS_KEY = "partial-github-pr.ai-models.v1";
+const HIDE_IGNORED_KEY = "partial-github-pr.hide-ignored.v1";
+const MAX_AI_INSTRUCTION_CHARS = 12000;
+const MAX_AI_MODEL_CHARS = 120;
+
+export function loadHideIgnored() {
+  try {
+    const raw = localStorage.getItem(HIDE_IGNORED_KEY);
+    if (raw === null) return true;
+    return raw !== "false";
+  } catch {
+    return true;
+  }
+}
+
+export function saveHideIgnored(hide) {
+  if (checking()) return;
+  try {
+    localStorage.setItem(HIDE_IGNORED_KEY, hide ? "true" : "false");
+  } catch {}
+}
+
+export function sanitizeAiModel(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.replace(/[\r\n\t]+/g, " ").trim().slice(0, MAX_AI_MODEL_CHARS);
+  if (!trimmed || trimmed.startsWith("-") || /\s/.test(trimmed)) return "";
+  return trimmed;
+}
+
+export function sanitizeAiInstruction(raw, fallback = DEFAULT_AI_INSTRUCTION) {
+  if (typeof raw !== "string") return fallback;
+  return raw.slice(0, MAX_AI_INSTRUCTION_CHARS);
+}
+
+function normalizeCachedModels(list) {
+  if (!Array.isArray(list)) return null;
+  const cleaned = [];
+  const seen = new Set();
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const id = typeof item.id === "string" ? item.id.trim() : "";
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const label = typeof item.label === "string" && item.label.trim() ? item.label.trim() : id;
+    cleaned.push({ id, label });
+  }
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+export function loadCachedAgyModels() {
+  try {
+    const raw = localStorage.getItem(AI_MODELS_KEY);
+    if (!raw) return null;
+    return normalizeCachedModels(JSON.parse(raw));
+  } catch {}
+  return null;
+}
+
+export function saveCachedAgyModels(models) {
+  if (checking()) return;
+  const normalized = normalizeCachedModels(models);
+  if (!normalized) return;
+  try {
+    localStorage.setItem(AI_MODELS_KEY, JSON.stringify(normalized));
+  } catch {}
+}
+
+export const DEFAULT_AI_INSTRUCTION =
+  "Focus on bugs, logic errors, edge cases, regressions, security issues, and maintainability. Be concise and high-signal; skip trivial formatting or style nitpicks.";
+
+export function defaultAiConfig() {
+  return {
+    effort: "high", // "high" | "xhigh"
+    model: "",
+    instruction: DEFAULT_AI_INSTRUCTION,
+  };
+}
+
+export function loadAiConfig() {
+  const defaults = defaultAiConfig();
+  try {
+    const raw = localStorage.getItem(AI_CONFIG_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return defaults;
+    const effort = parsed.effort === "xhigh" ? "xhigh" : "high";
+    const model = sanitizeAiModel(parsed.model);
+    const instruction = sanitizeAiInstruction(parsed.instruction, defaults.instruction);
+    return { effort, model, instruction };
+  } catch {
+    return defaults;
+  }
+}
+
+export function saveAiConfig(config) {
+  if (checking() || !config || typeof config !== "object" || Array.isArray(config)) return;
+  try {
+    const clean = {
+      effort: config.effort === "xhigh" ? "xhigh" : "high",
+      model: sanitizeAiModel(config.model),
+      instruction: sanitizeAiInstruction(config.instruction, DEFAULT_AI_INSTRUCTION),
+    };
+    localStorage.setItem(AI_CONFIG_KEY, JSON.stringify(clean));
+  } catch {}
+}
 
 function readStore() {
   try {

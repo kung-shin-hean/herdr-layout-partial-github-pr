@@ -93,11 +93,16 @@ export function buildReviewPrompt({ verdict, repo, summary, comments }) {
   if (comments.length > 0) {
     lines.push("");
     lines.push("Inline comments:");
+    const VALID_SEVERITIES = new Set(["bug", "warning", "suggestion", "nit"]);
     comments.forEach((c, i) => {
       const lineRef = c.line ? `L${c.line}` : c.oldLine ? `old L${c.oldLine}` : "diff";
-      const snippet = (c.code || "").trim().slice(0, 90);
+      const snippet = String(c.code ?? "").replace(/[\r\n]+/g, " ").trim().slice(0, 90);
       const quote = snippet ? ` (\`${snippet.replace(/`/g, "'")}\`)` : "";
-      lines.push(`${i + 1}. \`${c.file}:${lineRef}\`${quote}: ${c.body.trim()}`);
+      const rawSev = typeof c.severity === "string" ? c.severity.trim().toLowerCase() : "";
+      const sev = VALID_SEVERITIES.has(rawSev) ? `[${rawSev}] ` : "";
+      const safeFile = String(c.file ?? "unknown").replace(/[`\r\n]+/g, "").trim() || "unknown";
+      const safeBody = String(c.body ?? "").trim();
+      lines.push(`${i + 1}. ${sev}\`${safeFile}:${lineRef}\`${quote}: ${safeBody}`);
     });
   }
 
