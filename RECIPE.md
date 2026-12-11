@@ -11,7 +11,7 @@ The layout inherits the user's Herdr theme, fonts, and dark/light appearance (`b
 - **Left sidebar** (268px default, 44–480px range, folds to a 76px macOS / 44px Linux-Windows rail or hides via the `sidebar_button` layout option):
   - **Top bar** (46px, window drag handle): search/command trigger and sidebar collapse button.
   - **Spaces & Agents lists** (equal weight split, min 90px each, 1px `border` divider turning `accent` on hover/drag): grouped spaces and live agent list with helpers.
-  - **Footer** (32px): machine indicator and settings button.
+  - **Footer** (36px): machine indicator and settings button, aligned flush with the right-hand quota status line.
 - **Work area** (remaining width, stacked top to bottom):
   - **Tab bar** (46px, window drag handle, 35px active tab height with 9px rounded top corners and curved 9×9px feet joining the sheet): open tabs with program icons, agent status indicators, `+` new-tab menu button, and right-aligned panel toggles (`Files`, `Changes`, and `PR`). The `PR` button highlights with `selected` while the right panel is open and displays either a numeric `accent` badge for queued pending inline comments or a 6px status dot (`ansi2` when PR requested, `blocked` when Feedback sent).
   - **Sheet** (11px outer corners cut against `chrome`, 8px right and bottom margins, 1px `border` dividers turning `accent` on hover/drag; switches to rounded 11px cards with 4/8/12px gaps when `pane_gaps` is enabled):
@@ -28,6 +28,10 @@ The layout inherits the user's Herdr theme, fonts, and dark/light appearance (`b
            - **File list**: 26px rows with 10.5px status letter `A`/`M`/`D`/`U`, dim directory prefix, filename, optional `ignored` badge (when `Hide ignored` is off), comment count pill, `+add`/`−del`, and 16×16px `Viewed` checkbox.
            - **Syntax-highlighted unified diff**: mono font at terminal `font_size - 1` (clamped 11–13px); `accent`-tinted hunk headers, 30px old and 30px new right-aligned line-number gutters, 10px `+`/`-` column, subtle `ansi2`/`ansi1` line tints, and theme-aware syntax token colors (`ansi5` keywords, `ansi6` types/PascalCase C# types, `ansi2` strings, `ansi3` numbers/attributes/preprocessors, `ansi4` functions/properties, `dim` comments). Clicking any code line embeds an inline comment card (`surface` fill, `accent` top/bottom border, 2–5 row auto-growing textarea, `Cancel` and `Add comment` buttons) directly beneath that line; saved comments render inline right beneath their target line.
       5. **Review Footer** (`surface` background, 1px top `border`, 10px padding): optional dismissible notice banner, collapsible `Review` header with queued inline comment count or target agent hint, 2–5 row auto-growing summary textarea, and two right-aligned 30px action buttons: `Submit` (`raised` with `input` border, showing `Submit (N)` when inline comments are queued) and `Create PR` (solid `ansi2` fill with PR icon and WCAG-contrasting text).
+  - **Quota Status Line** (36px, `chrome` background under the sheet, aligned flush with `sidebar-footer`): Rule-of-3 equal-width provider sockets plus a right-aligned 24×24px `Refresh` button:
+    1. **Antigravity socket** (`surface` framed capsule, `border` 1px, 7px radius): `agy` icon, inline `5h` and `Wk` progress bars (`40px`, color-coded `ansi2` / `working` / `ansi1`), tabular monospace percentage, and reset countdown (`2h 1m`, `6d 21h`). Fetches `agy usage --json`; clicking opens a contextual popup showing both `Gemini Models` and `Claude and GPT models` buckets with exact local reset times.
+    2. **Claude socket** (`surface` framed capsule): Claude starburst icon and inline `5h` / `Wk` progress bars + countdowns fetched from standalone Claude Code OAuth (`https://api.anthropic.com/api/oauth/usage` via macOS Keychain `Claude Code-credentials` or `~/.claude/.credentials.json`, falling back gracefully to `~/.claude/.statusline-usage-cache`). Clicking opens a contextual popup with full window details and breakdown.
+    3. **Slot 3 · Empty** (minimal dashed capsule, `border_dashed()`): reserved 3rd socket maintaining Rule-of-3 visual balance for a future provider. Clicking opens a reserved-slot popover.
 
 ## How it behaves
 
@@ -67,7 +71,7 @@ root (row, title: "Partial GitHub PR", titlebar: "none", traffic_lights: [12, 16
 │   ├── sidebar-lists (column, divider: 1px border/accent)
 │   │   ├── spaces (block, weight: 1, min: 90)                 → mod: "sheet-side" { part: "spaces" }
 │   │   └── agents (block, weight: 1, min: 90)                 → mod: "sheet-side" { part: "agents" }
-│   └── sidebar-footer (block, px: 32)                         → mod: "sheet-side" { part: "foot" }
+│   └── sidebar-footer (block, px: 36)                         → mod: "sheet-side" { part: "foot" }
 └── work (column, resizable: false)
     ├── tabs (block, px: 46, window_drag: true)                → mod: "partial-github-pr-tabs"
     ├── work-body (row, resizable: false)
@@ -81,7 +85,7 @@ root (row, title: "Partial GitHub PR", titlebar: "none", traffic_lights: [12, 16
     │   │   └── pr-panel (column, px: 480, min: 340, max: 960, padding: [1, 0])
     │   │       └── pr-review (block)                          → mod: "partial-github-pr" { bare: true }
     │   └── sheet-right-margin (row, px: 8)
-    └── work-bottom (row, px: 8)
+    └── status-line (block, px: 36)                            → mod: "partial-github-pr-status"
 ```
 
 Layout options in `layouts/partial-github-pr.json`:
@@ -90,6 +94,7 @@ Layout options in `layouts/partial-github-pr.json`:
 - `sidebar_button`: choice (`rail`, `hide`; default `rail`).
 - `space_marks`: choice (`color`, `letter`; default `color`).
 - `helpers`: choice (`show`, `folded`; default `show`).
+- `usage_metric`: choice (`remaining`, `used`; default `remaining`) for the 5h & weekly quota status line.
 
 ### Mods and props
 
@@ -103,6 +108,10 @@ Layout options in `layouts/partial-github-pr.json`:
   - `state.js`: per-`root::branch` persistence in `localStorage` (`partial-github-pr.reviews.v1`, capped at 40 entries), global AI review config persistence (`partial-github-pr.ai-config.v1`), global `Hide ignored` toggle persistence (`partial-github-pr.hide-ignored.v1`, defaults to `true`), and badge sync to `shared("partial-github-pr.badge")`.
 - **`mods/partial-github-pr-tabs/`** (no props; opens itself as a popup with `{ hidden }` for overflow tabs):
   - `main.js` and `sidebar.js`: tab strip cloned from `sheet-tabs`, adding the `PR` toggle button with live badge from `shared("partial-github-pr.badge")`.
+- **`mods/partial-github-pr-status/`** (no props; opens itself as a popup with `{ popoverSocket }` for socket details; palette entries for `layout.toggle { id: "status-line" }` and `partial-github-pr-status.refresh`):
+  - `main.js`: Rule-of-3 bottom status bar (Antigravity framed capsule, standalone Claude Code framed capsule, minimal dashed empty Slot 3, plus refresh button), responsive countdown hiding, agent-completion debounced refresh, and detail popup overlay.
+  - `providers.js`: `agy usage --json` parser, standalone Claude Code OAuth (`https://api.anthropic.com/api/oauth/usage`) + Keychain/credentials/cache fallback loader, and reset countdown/local-time formatters.
+  - `state.js`: `localStorage` cache (`partial-github-pr-status.cache.v1`) and `shared("partial-github-pr-status.state")` sync between bar and popup overlay.
 
 ### Herdr APIs, commands, external programs, and art
 
@@ -129,6 +138,7 @@ Layout options in `layouts/partial-github-pr.json`:
 
 - `herdr-app check ~/.config/herdr-app/mods/partial-github-pr` exits 0 with no warnings.
 - `herdr-app check ~/.config/herdr-app/mods/partial-github-pr-tabs` exits 0 with no warnings.
+- `herdr-app check ~/.config/herdr-app/mods/partial-github-pr-status` exits 0 with no warnings.
 - `herdr-app do layout.switch --name partial-github-pr` switches cleanly and `herdr-app status` reports `"layout": "partial-github-pr"` and `"errors": []`.
 - Opening a space in a git repository on a feature branch displays the PR title, `Open` pill, `base ← head` branch comparison, commit summary in `Conversation`, and file list + unified diff in `Files changed`.
 - Typing `.cs` in the file filter input or clicking the `.cs` extension chip filters out non-C# files (including `.cs.meta`) and renders C# diffs with theme-aware syntax highlighting and a `C#` language badge.

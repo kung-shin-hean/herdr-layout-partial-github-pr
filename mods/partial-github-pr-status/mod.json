@@ -1,0 +1,17 @@
+{
+  "place": "none",
+  "title": "Quota Status Line",
+  "palette": [
+    {
+      "title": "Toggle Quota status line",
+      "command": "layout.toggle",
+      "args": { "id": "status-line" },
+      "words": "quota status line 5h weekly usage antigravity claude"
+    },
+    {
+      "title": "Refresh 5h & weekly quota",
+      "command": "partial-github-pr-status.refresh",
+      "words": "quota usage refresh antigravity claude 5h weekly"
+    }
+  ]
+}
