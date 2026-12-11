@@ -217,6 +217,22 @@
           "label": "Folded"
         }
       ]
+    },
+    "usage_metric": {
+      "kind": "choice",
+      "label": "Quota status metric",
+      "description": "Show 5h and weekly quota as percentage remaining or percentage used.",
+      "default": "remaining",
+      "choices": [
+        {
+          "value": "remaining",
+          "label": "Remaining %"
+        },
+        {
+          "value": "used",
+          "label": "Used %"
+        }
+      ]
     }
   },
   "titlebar": "none",
@@ -292,7 +308,7 @@
           "id": "sidebar-footer",
           "type": "block",
           "size": {
-            "px": 32
+            "px": 36
           },
           "content": {
             "mod": "sheet-side",
@@ -453,12 +469,14 @@
           ]
         },
         {
-          "id": "work-bottom",
-          "type": "row",
+          "id": "status-line",
+          "type": "block",
           "size": {
-            "px": 8
+            "px": 36
           },
-          "children": []
+          "content": {
+            "mod": "partial-github-pr-status"
+          }
         }
       ]
     }
