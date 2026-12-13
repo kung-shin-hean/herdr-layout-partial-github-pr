@@ -21,13 +21,30 @@ import {
   formatCountdown,
   formatLocalReset,
   formatTimeAgo,
-  levelFor,
 } from "./providers.js";
 import {
+  WEEKDAY_ORDER,
+  WEEKLY_PRESETS,
+  combinedLevel,
+  computeBucketPacing,
+  defaultPacingConfig,
+  effectiveDailyBudgetPct,
+  formatBucketPaceDetail,
+  formatHour,
+  formatPaceBadge,
+  formatPaceDeltaCompact,
+  formatRate,
+  formatScheduleSummary,
+  formatTooltipPace,
+} from "./pacing.js";
+import {
   loadCachedState,
+  loadPacingConfig,
   publishSharedState,
+  readSharedPacingConfig,
   readSharedState,
   saveCachedState,
+  savePacingConfig,
 } from "./state.js";
 
 const POLL_MS = 120_000;
@@ -67,10 +84,16 @@ function findNode(node, id) {
   return null;
 }
 
-function levelColor(remaining, t) {
-  const lvl = levelFor(remaining);
+function levelColor(remaining, pacing, pacingOn, t) {
+  const lvl = combinedLevel(remaining, pacing, pacingOn);
   if (lvl === "crit") return t.ansi1;
   if (lvl === "warn") return t.working;
+  return t.ansi2;
+}
+
+function paceStatusColor(status, t) {
+  if (status === "exhausted" || status === "crit") return t.ansi1;
+  if (status === "warn") return t.working;
   return t.ansi2;
 }
 
@@ -82,16 +105,31 @@ function metricMode() {
   return layoutOptions()?.usage_metric === "used" ? "used" : "remaining";
 }
 
+function isPacingActive(pacingCfg) {
+  return layoutOptions()?.usage_pacing !== "off" && pacingCfg?.enabled !== false;
+}
+
 function displayFraction(bucket, mode) {
   if (!bucket) return 0;
   return mode === "used" ? clamp01(bucket.used) : clamp01(bucket.remaining);
+}
+
+function expectedFraction(pacing, mode) {
+  if (!pacing?.available) return null;
+  return mode === "used" ? clamp01(pacing.expectedUsed) : clamp01(pacing.expectedRemaining);
 }
 
 function displayPercent(bucket, mode) {
   return Math.round(displayFraction(bucket, mode) * 100);
 }
 
-function buildSocketTooltip(provider, mode, nowMs) {
+function sameDaySet(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  const setA = new Set(a);
+  return b.every((d) => setA.has(d));
+}
+
+function buildSocketTooltip(provider, mode, pacingCfg, pacingOn, nowMs) {
   if (!provider) return "Click for details";
   if (provider.status === "loading" && !provider.fiveH) {
     return `${provider.label}: fetching 5h & weekly quota…`;
@@ -103,13 +141,22 @@ function buildSocketTooltip(provider, mode, nowMs) {
   const parts = [];
   if (provider.fiveH) {
     const cd = formatCountdown(provider.fiveH.resetsAt, nowMs);
-    parts.push(`5h ${displayPercent(provider.fiveH, mode)}% ${word}${cd ? ` (${cd})` : ""}`);
+    const fivePace = pacingOn
+      ? formatTooltipPace(computeBucketPacing("fiveH", provider.fiveH, pacingCfg, nowMs))
+      : "";
+    const meta = [cd, fivePace].filter(Boolean).join(", ");
+    parts.push(`5h ${displayPercent(provider.fiveH, mode)}% ${word}${meta ? ` (${meta})` : ""}`);
   }
   if (provider.weekly) {
     const cd = formatCountdown(provider.weekly.resetsAt, nowMs);
-    parts.push(`Wk ${displayPercent(provider.weekly, mode)}% ${word}${cd ? ` (${cd})` : ""}`);
+    const weekPace = pacingOn
+      ? formatTooltipPace(computeBucketPacing("weekly", provider.weekly, pacingCfg, nowMs))
+      : "";
+    const meta = [cd, weekPace].filter(Boolean).join(", ");
+    parts.push(`Wk ${displayPercent(provider.weekly, mode)}% ${word}${meta ? ` (${meta})` : ""}`);
   }
-  return `${provider.label} · ${parts.join(" · ")} — click for details`;
+  const sched = pacingOn ? ` · ${formatScheduleSummary(pacingCfg)}` : "";
+  return `${provider.label} · ${parts.join(" · ")}${sched} — click for details`;
 }
 
 export default class QuotaStatusLine extends View {
@@ -117,12 +164,14 @@ export default class QuotaStatusLine extends View {
     const p = props();
     if (p?.popoverSocket) {
       this.popoverSocket = p.popoverSocket;
+      this.showPacingSettings = p.popoverSocket === "pacing";
       this.focus = cx.focus_handle();
       if (!checking()) this.focus.focus();
       return;
     }
 
     this.popoverSocket = null;
+    this.showPacingSettings = false;
     this.barWidthPx = null;
     this.pollTimer = null;
     this.tickTimer = null;
@@ -134,6 +183,7 @@ export default class QuotaStatusLine extends View {
     if (checking()) return;
 
     publishSharedState(this.state);
+    savePacingConfig(loadPacingConfig());
     this.startTimers(cx);
     this.listenCommands(cx);
     this.refreshAll(cx);
@@ -174,6 +224,8 @@ export default class QuotaStatusLine extends View {
         if (!cmd) break;
         if (cmd === "refresh" || cmd === "partial-github-pr-status.refresh") {
           this.refreshAll(cx);
+        } else if (cmd === "pacing" || cmd === "partial-github-pr-status.pacing") {
+          this.openSocketPopover("pacing");
         }
       }
     });
@@ -262,33 +314,51 @@ export default class QuotaStatusLine extends View {
 
   openSocketPopover(socketKey) {
     if (checking()) return;
-    let height = 210;
-    if (socketKey === "antigravity") {
+    let width = 384;
+    let height = 220;
+    if (socketKey === "pacing") {
+      height = 496;
+    } else if (socketKey === "antigravity") {
       const groupCount = Math.max(1, this.state.antigravity?.groups?.length || 2);
-      height = Math.min(420, 108 + groupCount * 124);
+      height = Math.min(520, Math.max(330, 114 + groupCount * 172));
     } else if (socketKey === "claude") {
       const groupCount = Math.max(1, this.state.claude?.groups?.length || 1);
-      height = Math.min(380, 108 + groupCount * 124);
+      height = Math.min(500, Math.max(330, 114 + groupCount * 172));
     } else {
+      width = 356;
       height = 176;
     }
 
     openOverlay({
       mod: "partial-github-pr-status",
       kind: "popup",
-      width: 356,
+      width,
       height,
       at: "pointer",
       props: { popoverSocket: socketKey },
     });
   }
 
-  renderProgressWindow(label, bucket, barW, showReset, mode, t, monoFont, nowMs) {
+  renderProgressWindow(label, windowKind, bucket, opts, t, monoFont, nowMs) {
+    const { mode, barW, showReset, showPaceDelta, pacingCfg, pacingOn } = opts;
+    const pacing = pacingOn ? computeBucketPacing(windowKind, bucket, pacingCfg, nowMs) : null;
     const frac = displayFraction(bucket, mode);
     const pct = Math.round(frac * 100);
     const fillPx = Math.max(0, Math.min(barW, Math.round(frac * barW)));
-    const col = levelColor(bucket.remaining, t);
+    const col = levelColor(bucket.remaining, pacing, pacingOn, t);
     const countdown = showReset ? formatCountdown(bucket.resetsAt, nowMs) : "";
+
+    const expFrac = pacingOn ? expectedFraction(pacing, mode) : null;
+    const markerPx =
+      expFrac !== null ? Math.max(0, Math.min(barW - 2, Math.round(expFrac * barW) - 1)) : null;
+
+    const showDelta =
+      showPaceDelta &&
+      pacingOn &&
+      pacing?.available &&
+      (pacing.status === "warn" || pacing.status === "crit");
+    const deltaLabel = showDelta ? formatPaceDeltaCompact(pacing) : "";
+    const deltaCol = showDelta ? paceStatusColor(pacing.status, t) : t.dim;
 
     return h_flex()
       .items_center()
@@ -297,13 +367,34 @@ export default class QuotaStatusLine extends View {
       .child(div().text_size(10).font_medium().text_color(t.dim).child(label))
       .child(
         div()
+          .relative()
           .w(barW)
-          .h(5)
-          .rounded(3)
-          .bg(t.raised)
-          .overflow_hidden()
+          .h(11)
           .flex_none()
-          .when(fillPx > 0, (el) => el.child(div().w(fillPx).h_full().rounded(3).bg(col)))
+          .child(
+            div()
+              .absolute()
+              .left(0)
+              .top(3)
+              .w(barW)
+              .h(5)
+              .rounded(3)
+              .bg(t.raised)
+              .overflow_hidden()
+              .when(fillPx > 0, (el) => el.child(div().w(fillPx).h_full().rounded(3).bg(col)))
+          )
+          .when(markerPx !== null, (el) =>
+            el.child(
+              div()
+                .absolute()
+                .left(markerPx)
+                .top(1)
+                .w(2)
+                .h(9)
+                .rounded(1)
+                .bg(t.foreground)
+            )
+          )
       )
       .child(
         div()
@@ -312,6 +403,16 @@ export default class QuotaStatusLine extends View {
           .text_color(col)
           .when(Boolean(monoFont), (el) => el.font_family(monoFont))
           .child(`${pct}%`)
+      )
+      .when(Boolean(deltaLabel), (el) =>
+        el.child(
+          div()
+            .text_size(9.5)
+            .font_semibold()
+            .text_color(deltaCol)
+            .when(Boolean(monoFont), (el) => el.font_family(monoFont))
+            .child(deltaLabel)
+        )
       )
       .when(Boolean(countdown), (el) =>
         el.child(
@@ -324,9 +425,9 @@ export default class QuotaStatusLine extends View {
       );
   }
 
-  renderActiveSocket(id, iconPath, iconColor, label, provider, opts, t, monoFont, nowMs, cx) {
-    const { mode, barW, showReset, compactLabel } = opts;
-    const tip = buildSocketTooltip(provider, mode, nowMs);
+  renderActiveSocket(id, iconPath, iconColor, label, provider, opts, t, monoFont, nowMs) {
+    const { mode, showReset, compactLabel, pacingCfg, pacingOn } = opts;
+    const tip = buildSocketTooltip(provider, mode, pacingCfg, pacingOn, nowMs);
     const shownLabel = compactLabel && id === "antigravity" ? "Agy" : label;
     const hasData = Boolean(provider?.fiveH || provider?.weekly);
 
@@ -345,10 +446,10 @@ export default class QuotaStatusLine extends View {
         .gap(showReset ? 10 : 8)
         .flex_none()
         .when(Boolean(provider.fiveH), (el) =>
-          el.child(this.renderProgressWindow("5h", provider.fiveH, barW, showReset, mode, t, monoFont, nowMs))
+          el.child(this.renderProgressWindow("5h", "fiveH", provider.fiveH, opts, t, monoFont, nowMs))
         )
         .when(Boolean(provider.weekly), (el) =>
-          el.child(this.renderProgressWindow("Wk", provider.weekly, barW, showReset, mode, t, monoFont, nowMs))
+          el.child(this.renderProgressWindow("Wk", "weekly", provider.weekly, opts, t, monoFont, nowMs))
         );
     } else if (provider?.status === "error") {
       const shortErr = (provider.error || "Unavailable").slice(0, 32);
@@ -420,17 +521,32 @@ export default class QuotaStatusLine extends View {
       .child(div().text_size(11).font_medium().truncate().child("Slot 3 · Empty"));
   }
 
-  renderPopoverBucket(title, bucket, mode, t, monoFont, nowMs) {
+  renderPopoverBucket(title, windowKind, bucket, mode, pacingCfg, pacingOn, t, monoFont, nowMs) {
     if (!bucket) return null;
-    const trackW = 306;
+    const trackW = 326;
+    const pacing = pacingOn ? computeBucketPacing(windowKind, bucket, pacingCfg, nowMs) : null;
     const frac = displayFraction(bucket, mode);
     const pct = Math.round(frac * 100);
     const fillPx = Math.max(0, Math.min(trackW, Math.round(frac * trackW)));
-    const col = levelColor(bucket.remaining, t);
+    const col = levelColor(bucket.remaining, pacing, pacingOn, t);
     const metricWord = mode === "used" ? "used" : "remaining";
     const cd = formatCountdown(bucket.resetsAt, nowMs);
     const localReset = formatLocalReset(bucket.resetsAt, nowMs);
     const resetLine = cd ? `Resets in ${cd} · ${localReset}` : localReset;
+
+    const expFrac = pacingOn ? expectedFraction(pacing, mode) : null;
+    const markerPx =
+      expFrac !== null ? Math.max(0, Math.min(trackW - 2, Math.round(expFrac * trackW) - 1)) : null;
+
+    const badgeText = pacingOn && pacing?.available ? formatPaceBadge(pacing) : "";
+    const badgeColor = pacing?.available ? paceStatusColor(pacing.status, t) : t.dim;
+    const paceDetail = pacingOn ? formatBucketPaceDetail(pacing, mode) : "";
+    const paceDetailColor =
+      pacing?.available && (pacing.status === "crit" || pacing.status === "exhausted")
+        ? t.ansi1
+        : pacing?.available && pacing.status === "warn"
+        ? t.working
+        : t.muted;
 
     return v_flex()
       .w_full()
@@ -440,26 +556,737 @@ export default class QuotaStatusLine extends View {
           .w_full()
           .items_center()
           .justify_between()
-          .child(div().text_size(11.5).text_color(t.muted).child(title))
+          .gap(6)
+          .child(
+            h_flex()
+              .items_center()
+              .gap(6)
+              .min_w(0)
+              .child(div().text_size(11.5).text_color(t.muted).child(title))
+              .when(Boolean(badgeText), (el) =>
+                el.child(
+                  div()
+                    .px(6)
+                    .py(1)
+                    .rounded(9)
+                    .bg(alpha(badgeColor, "22"))
+                    .border_1()
+                    .border_color(alpha(badgeColor, "66"))
+                    .text_size(9.5)
+                    .font_semibold()
+                    .text_color(badgeColor)
+                    .child(badgeText)
+                )
+              )
+          )
           .child(
             div()
               .text_size(11.5)
               .font_semibold()
               .text_color(col)
+              .flex_none()
               .when(Boolean(monoFont), (el) => el.font_family(monoFont))
               .child(`${pct}% ${metricWord}`)
           )
       )
       .child(
         div()
+          .relative()
           .w(trackW)
-          .h(6)
-          .rounded(3)
-          .bg(t.raised)
-          .overflow_hidden()
-          .when(fillPx > 0, (el) => el.child(div().w(fillPx).h_full().rounded(3).bg(col)))
+          .h(14)
+          .child(
+            div()
+              .absolute()
+              .left(0)
+              .top(4)
+              .w(trackW)
+              .h(6)
+              .rounded(3)
+              .bg(t.raised)
+              .overflow_hidden()
+              .when(fillPx > 0, (el) => el.child(div().w(fillPx).h_full().rounded(3).bg(col)))
+          )
+          .when(markerPx !== null, (el) =>
+            el.child(
+              div()
+                .absolute()
+                .left(markerPx)
+                .top(1)
+                .w(2)
+                .h(12)
+                .rounded(1)
+                .bg(t.foreground)
+            )
+          )
       )
-      .child(div().text_size(10.5).text_color(t.dim).child(resetLine));
+      .when(Boolean(paceDetail), (el) =>
+        el.child(div().text_size(10.5).text_color(paceDetailColor).child(paceDetail))
+      )
+      .child(div().text_size(10).text_color(t.dim).child(resetLine));
+  }
+
+  renderStepButton(id, label, disabled, onClick, t) {
+    return div()
+      .id(id)
+      .h(22)
+      .min_w(24)
+      .px(6)
+      .flex()
+      .items_center()
+      .justify_center()
+      .rounded(5)
+      .bg(t.raised)
+      .border_1()
+      .border_color(t.border)
+      .text_size(10.5)
+      .font_medium()
+      .text_color(disabled ? t.dim : t.foreground)
+      .when(disabled, (el) => el.opacity(0.45))
+      .when(!disabled, (el) =>
+        el.cursor_pointer().hover((s) => s.bg(t.hover).border_color(t.dim)).on_click(onClick)
+      )
+      .child(label);
+  }
+
+  renderSegmentPill(id, label, active, onClick, t) {
+    return div()
+      .id(id)
+      .h(22)
+      .px(8)
+      .flex()
+      .items_center()
+      .justify_center()
+      .rounded(5)
+      .bg(active ? alpha(t.accent, "26") : t.raised)
+      .border_1()
+      .border_color(active ? t.accent : t.border)
+      .text_size(10.5)
+      .font_medium()
+      .text_color(active ? t.accent : t.muted)
+      .cursor_pointer()
+      .hover((s) => s.border_color(active ? t.accent : t.dim).text_color(active ? t.accent : t.foreground))
+      .on_click(onClick)
+      .child(label);
+  }
+
+  renderPacingSettingsPopover(t, close, header, wrap, monoFont) {
+    const cfg = readSharedPacingConfig();
+    const layoutOff = layoutOptions()?.usage_pacing === "off";
+    const autoDaily = 100 / Math.max(1, cfg.workdays.length);
+    const activeDaily = effectiveDailyBudgetPct(cfg);
+    const weeklyTotal = Math.round(cfg.workdays.length * activeDaily);
+    const isCustomDaily = cfg.dailyBudgetPct !== null;
+    const fiveHRate = cfg.fiveHTargetPct / 5;
+    const fiveHBuffer = Math.max(0, 100 - cfg.fiveHTargetPct);
+    const workSpanHours = Math.max(1, cfg.workEndHour - cfg.workStartHour);
+
+    const update = (patch, cx) => {
+      savePacingConfig({ ...readSharedPacingConfig(), ...patch });
+      cx.notify();
+    };
+
+    const toggleDay = (day, cx) => {
+      const current = readSharedPacingConfig();
+      const exists = current.workdays.includes(day);
+      if (exists && current.workdays.length <= 1) return;
+      const nextDays = exists
+        ? current.workdays.filter((d) => d !== day)
+        : [...current.workdays, day];
+      savePacingConfig({ ...current, workdays: nextDays });
+      cx.notify();
+    };
+
+    const canGoBack = this.popoverSocket && this.popoverSocket !== "pacing";
+    const subtitle = layoutOff
+      ? "Disabled in Layout Options (Quota pacing: Off)"
+      : formatScheduleSummary(cfg);
+
+    const masterRow = h_flex()
+      .w_full()
+      .px(10)
+      .py(8)
+      .rounded(8)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
+      .items_center()
+      .justify_between()
+      .gap(8)
+      .child(
+        v_flex()
+          .gap(1)
+          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("Pacing indicators"))
+          .child(
+            div()
+              .text_size(10)
+              .text_color(layoutOff ? t.working : t.dim)
+              .child(
+                layoutOff
+                  ? "Enable 'Quota pacing' in Layout Options to display"
+                  : "Show target ticks & overuse alerts on 5h and weekly bars"
+              )
+          )
+      )
+      .child(
+        h_flex()
+          .gap(4)
+          .flex_none()
+          .child(
+            this.renderSegmentPill("pace-toggle-on", "On", cfg.enabled, (_e, cx) =>
+              update({ enabled: true }, cx), t
+            )
+          )
+          .child(
+            this.renderSegmentPill("pace-toggle-off", "Off", !cfg.enabled, (_e, cx) =>
+              update({ enabled: false }, cx), t
+            )
+          )
+      );
+
+    const weeklyCard = v_flex()
+      .w_full()
+      .p(10)
+      .gap(8)
+      .rounded(8)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .justify_between()
+          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("Weekly Schedule"))
+          .child(
+            div()
+              .text_size(10.5)
+              .font_medium()
+              .text_color(t.accent)
+              .when(Boolean(monoFont), (el) => el.font_family(monoFont))
+              .child(
+                `${cfg.workdays.length}d × ${formatRate(activeDaily)}%/d = ${Math.min(100, weeklyTotal)}%`
+              )
+          )
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .gap(4)
+          .children(
+            WEEKLY_PRESETS.map((preset) => {
+              const active = !isCustomDaily && sameDaySet(cfg.workdays, preset.workdays);
+              return div()
+                .id(`pace-preset-${preset.id}`)
+                .flex_1()
+                .h(22)
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(5)
+                .bg(active ? alpha(t.accent, "26") : t.raised)
+                .border_1()
+                .border_color(active ? t.accent : t.border)
+                .text_size(10)
+                .font_medium()
+                .text_color(active ? t.accent : t.muted)
+                .cursor_pointer()
+                .hover((s) =>
+                  s
+                    .border_color(active ? t.accent : t.dim)
+                    .text_color(active ? t.accent : t.foreground)
+                )
+                .on_click((_e, cx) =>
+                  update({ workdays: [...preset.workdays], dailyBudgetPct: null }, cx)
+                )
+                .child(preset.label);
+            })
+          )
+      )
+      .child(
+        v_flex()
+          .w_full()
+          .gap(4)
+          .child(div().text_size(10).text_color(t.dim).child("Workdays (pace pauses on off-days)"))
+          .child(
+            h_flex()
+              .w_full()
+              .gap(4)
+              .children(
+                WEEKDAY_ORDER.map(({ day, label }) => {
+                  const active = cfg.workdays.includes(day);
+                  return div()
+                    .id(`pace-day-${day}`)
+                    .flex_1()
+                    .h(24)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(5)
+                    .bg(active ? alpha(t.accent, "26") : t.raised)
+                    .border_1()
+                    .border_color(active ? t.accent : t.border)
+                    .text_size(10.5)
+                    .font_semibold()
+                    .text_color(active ? t.accent : t.dim)
+                    .cursor_pointer()
+                    .hover((s) =>
+                      s
+                        .border_color(active ? t.accent : t.dim)
+                        .text_color(active ? t.accent : t.foreground)
+                    )
+                    .on_click((_e, cx) => toggleDay(day, cx))
+                    .child(label);
+                })
+              )
+          )
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .justify_between()
+          .gap(6)
+          .child(div().text_size(10.5).text_color(t.muted).child("Daily budget"))
+          .child(
+            h_flex()
+              .gap(4)
+              .child(
+                this.renderSegmentPill(
+                  "pace-daily-auto",
+                  `Auto (${formatRate(autoDaily)}%)`,
+                  !isCustomDaily,
+                  (_e, cx) => update({ dailyBudgetPct: null }, cx),
+                  t
+                )
+              )
+              .child(
+                this.renderSegmentPill(
+                  "pace-daily-custom",
+                  "Custom",
+                  isCustomDaily,
+                  (_e, cx) => update({ dailyBudgetPct: Math.round(activeDaily) }, cx),
+                  t
+                )
+              )
+          )
+      )
+      .when(isCustomDaily, (el) =>
+        el.child(
+          h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .pt(2)
+            .child(
+              div()
+                .text_size(10)
+                .text_color(weeklyTotal > 100 ? t.working : t.dim)
+                .child(
+                  weeklyTotal > 100
+                    ? `Caps at 100% after ${(100 / activeDaily).toFixed(1)} workdays`
+                    : `${weeklyTotal}% weekly target (${100 - weeklyTotal}% reserve)`
+                )
+            )
+            .child(
+              h_flex()
+                .items_center()
+                .gap(4)
+                .child(
+                  this.renderStepButton(
+                    "pace-daily-m5",
+                    "-5",
+                    cfg.dailyBudgetPct <= 1,
+                    (_e, cx) => update({ dailyBudgetPct: Math.max(1, cfg.dailyBudgetPct - 5) }, cx),
+                    t
+                  )
+                )
+                .child(
+                  this.renderStepButton(
+                    "pace-daily-m1",
+                    "-1",
+                    cfg.dailyBudgetPct <= 1,
+                    (_e, cx) => update({ dailyBudgetPct: Math.max(1, cfg.dailyBudgetPct - 1) }, cx),
+                    t
+                  )
+                )
+                .child(
+                  div()
+                    .min_w(38)
+                    .flex()
+                    .justify_center()
+                    .text_size(11)
+                    .font_semibold()
+                    .text_color(t.foreground)
+                    .when(Boolean(monoFont), (e) => e.font_family(monoFont))
+                    .child(`${cfg.dailyBudgetPct}%`)
+                )
+                .child(
+                  this.renderStepButton(
+                    "pace-daily-p1",
+                    "+1",
+                    cfg.dailyBudgetPct >= 100,
+                    (_e, cx) => update({ dailyBudgetPct: Math.min(100, cfg.dailyBudgetPct + 1) }, cx),
+                    t
+                  )
+                )
+                .child(
+                  this.renderStepButton(
+                    "pace-daily-p5",
+                    "+5",
+                    cfg.dailyBudgetPct >= 100,
+                    (_e, cx) => update({ dailyBudgetPct: Math.min(100, cfg.dailyBudgetPct + 5) }, cx),
+                    t
+                  )
+                )
+            )
+        )
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .justify_between()
+          .gap(6)
+          .child(div().text_size(10.5).text_color(t.muted).child("Active hours"))
+          .child(
+            h_flex()
+              .gap(4)
+              .child(
+                this.renderSegmentPill(
+                  "pace-hrs-full",
+                  "Full day (24h)",
+                  !cfg.useWorkHours,
+                  (_e, cx) => update({ useWorkHours: false }, cx),
+                  t
+                )
+              )
+              .child(
+                this.renderSegmentPill(
+                  "pace-hrs-custom",
+                  "Work hours",
+                  cfg.useWorkHours,
+                  (_e, cx) => update({ useWorkHours: true }, cx),
+                  t
+                )
+              )
+          )
+      )
+      .when(cfg.useWorkHours, (el) =>
+        el.child(
+          v_flex()
+            .w_full()
+            .gap(4)
+            .pt(2)
+            .child(
+              h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                  h_flex()
+                    .items_center()
+                    .gap(4)
+                    .child(div().text_size(10).text_color(t.dim).child("Start"))
+                    .child(
+                      this.renderStepButton(
+                        "pace-start-m",
+                        "-",
+                        cfg.workStartHour <= 0,
+                        (_e, cx) => update({ workStartHour: Math.max(0, cfg.workStartHour - 1) }, cx),
+                        t
+                      )
+                    )
+                    .child(
+                      div()
+                        .min_w(36)
+                        .flex()
+                        .justify_center()
+                        .text_size(10.5)
+                        .font_semibold()
+                        .text_color(t.foreground)
+                        .when(Boolean(monoFont), (e) => e.font_family(monoFont))
+                        .child(formatHour(cfg.workStartHour))
+                    )
+                    .child(
+                      this.renderStepButton(
+                        "pace-start-p",
+                        "+",
+                        cfg.workStartHour >= cfg.workEndHour - 1,
+                        (_e, cx) =>
+                          update(
+                            { workStartHour: Math.min(cfg.workEndHour - 1, cfg.workStartHour + 1) },
+                            cx
+                          ),
+                        t
+                      )
+                    )
+                )
+                .child(
+                  h_flex()
+                    .items_center()
+                    .gap(4)
+                    .child(div().text_size(10).text_color(t.dim).child("End"))
+                    .child(
+                      this.renderStepButton(
+                        "pace-end-m",
+                        "-",
+                        cfg.workEndHour <= cfg.workStartHour + 1,
+                        (_e, cx) =>
+                          update(
+                            { workEndHour: Math.max(cfg.workStartHour + 1, cfg.workEndHour - 1) },
+                            cx
+                          ),
+                        t
+                      )
+                    )
+                    .child(
+                      div()
+                        .min_w(36)
+                        .flex()
+                        .justify_center()
+                        .text_size(10.5)
+                        .font_semibold()
+                        .text_color(t.foreground)
+                        .when(Boolean(monoFont), (e) => e.font_family(monoFont))
+                        .child(formatHour(cfg.workEndHour))
+                    )
+                    .child(
+                      this.renderStepButton(
+                        "pace-end-p",
+                        "+",
+                        cfg.workEndHour >= 24,
+                        (_e, cx) => update({ workEndHour: Math.min(24, cfg.workEndHour + 1) }, cx),
+                        t
+                      )
+                    )
+                )
+            )
+            .child(
+              div()
+                .text_size(10)
+                .text_color(t.dim)
+                .child(`${workSpanHours}h/workday · weekly pace pauses outside these hours`)
+            )
+        )
+      );
+
+    const fiveHCard = v_flex()
+      .w_full()
+      .p(10)
+      .gap(6)
+      .rounded(8)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .justify_between()
+          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("5-Hour Window"))
+          .child(
+            div()
+              .text_size(10.5)
+              .font_medium()
+              .text_color(t.accent)
+              .when(Boolean(monoFont), (el) => el.font_family(monoFont))
+              .child(
+                fiveHBuffer > 0
+                  ? `${formatRate(fiveHRate)}%/hr · ${fiveHBuffer}% buffer`
+                  : `${formatRate(fiveHRate)}%/hr · linear`
+              )
+          )
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .justify_between()
+          .child(div().text_size(10.5).text_color(t.muted).child("Target budget over 5h"))
+          .child(
+            h_flex()
+              .items_center()
+              .gap(4)
+              .child(
+                this.renderStepButton(
+                  "pace-5h-m",
+                  "-5",
+                  cfg.fiveHTargetPct <= 20,
+                  (_e, cx) => update({ fiveHTargetPct: Math.max(20, cfg.fiveHTargetPct - 5) }, cx),
+                  t
+                )
+              )
+              .child(
+                div()
+                  .min_w(38)
+                  .flex()
+                  .justify_center()
+                  .text_size(11)
+                  .font_semibold()
+                  .text_color(t.foreground)
+                  .when(Boolean(monoFont), (e) => e.font_family(monoFont))
+                  .child(`${cfg.fiveHTargetPct}%`)
+              )
+              .child(
+                this.renderStepButton(
+                  "pace-5h-p",
+                  "+5",
+                  cfg.fiveHTargetPct >= 100,
+                  (_e, cx) => update({ fiveHTargetPct: Math.min(100, cfg.fiveHTargetPct + 5) }, cx),
+                  t
+                )
+              )
+          )
+      );
+
+    const thresholdsCard = v_flex()
+      .w_full()
+      .p(10)
+      .gap(6)
+      .rounded(8)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
+      .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("Overuse Alerts"))
+      .child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .justify_between()
+          .child(
+            h_flex()
+              .items_center()
+              .gap(4)
+              .child(div().text_size(10.5).text_color(t.working).child("Warn"))
+              .child(
+                this.renderStepButton(
+                  "pace-warn-m",
+                  "-",
+                  cfg.warnOverPct <= 2,
+                  (_e, cx) => update({ warnOverPct: Math.max(2, cfg.warnOverPct - 1) }, cx),
+                  t
+                )
+              )
+              .child(
+                div()
+                  .min_w(32)
+                  .flex()
+                  .justify_center()
+                  .text_size(10.5)
+                  .font_semibold()
+                  .text_color(t.foreground)
+                  .when(Boolean(monoFont), (e) => e.font_family(monoFont))
+                  .child(`+${cfg.warnOverPct}%`)
+              )
+              .child(
+                this.renderStepButton(
+                  "pace-warn-p",
+                  "+",
+                  cfg.warnOverPct >= cfg.critOverPct - 1,
+                  (_e, cx) =>
+                    update(
+                      { warnOverPct: Math.min(cfg.critOverPct - 1, cfg.warnOverPct + 1) },
+                      cx
+                    ),
+                  t
+                )
+              )
+          )
+          .child(
+            h_flex()
+              .items_center()
+              .gap(4)
+              .child(div().text_size(10.5).text_color(t.ansi1).child("Crit"))
+              .child(
+                this.renderStepButton(
+                  "pace-crit-m",
+                  "-",
+                  cfg.critOverPct <= cfg.warnOverPct + 1,
+                  (_e, cx) =>
+                    update(
+                      { critOverPct: Math.max(cfg.warnOverPct + 1, cfg.critOverPct - 5) },
+                      cx
+                    ),
+                  t
+                )
+              )
+              .child(
+                div()
+                  .min_w(36)
+                  .flex()
+                  .justify_center()
+                  .text_size(10.5)
+                  .font_semibold()
+                  .text_color(t.foreground)
+                  .when(Boolean(monoFont), (e) => e.font_family(monoFont))
+                  .child(`+${cfg.critOverPct}%`)
+              )
+              .child(
+                this.renderStepButton(
+                  "pace-crit-p",
+                  "+",
+                  cfg.critOverPct >= 50,
+                  (_e, cx) => update({ critOverPct: Math.min(50, cfg.critOverPct + 5) }, cx),
+                  t
+                )
+              )
+          )
+      );
+
+    const footer = h_flex()
+      .w_full()
+      .pt(8)
+      .border_t_1()
+      .border_color(t.border)
+      .items_center()
+      .justify_between()
+      .child(
+        div()
+          .id("pace-reset-defaults")
+          .text_size(10.5)
+          .text_color(t.dim)
+          .cursor_pointer()
+          .hover((s) => s.text_color(t.foreground))
+          .on_click((_e, cx) => {
+            savePacingConfig(defaultPacingConfig());
+            cx.notify();
+          })
+          .child("Reset defaults")
+      )
+      .child(
+        div()
+          .id("pace-done-btn")
+          .text_size(10.5)
+          .font_medium()
+          .text_color(t.accent)
+          .cursor_pointer()
+          .hover((s) => s.text_color(t.foreground))
+          .on_click((_e, cx) => {
+            if (canGoBack) {
+              this.showPacingSettings = false;
+              cx.notify();
+            } else {
+              close();
+            }
+          })
+          .child(canGoBack ? "← Back to quota" : "Done")
+      );
+
+    return wrap([
+      header("mods/partial-github-pr-status/sliders.svg", t.accent, "Usage Pacing", subtitle),
+      v_flex()
+        .id("pace-settings-scroll")
+        .flex_1()
+        .min_h(0)
+        .w_full()
+        .overflow_y_scroll()
+        .gap(8)
+        .child(masterRow)
+        .child(weeklyCard)
+        .child(fiveHCard)
+        .child(thresholdsCard),
+      footer,
+    ]);
   }
 
   renderPopover(t) {
@@ -468,6 +1295,8 @@ export default class QuotaStatusLine extends View {
     const monoFont = settings()?.font_family;
     const nowMs = Date.now();
     const sharedState = readSharedState();
+    const pacingCfg = readSharedPacingConfig();
+    const pacingOn = isPacingActive(pacingCfg);
     const socket = this.popoverSocket;
 
     const header = (iconPath, iconColor, title, subtitle) =>
@@ -522,6 +1351,10 @@ export default class QuotaStatusLine extends View {
           }
         })
         .children(children);
+
+    if (this.showPacingSettings) {
+      return this.renderPacingSettingsPopover(t, close, header, wrap, monoFont);
+    }
 
     if (socket === "empty") {
       const chips = ["Codex", "Cursor", "OpenAI", "Custom CLI"];
@@ -582,8 +1415,30 @@ export default class QuotaStatusLine extends View {
       ? groups.map((g, idx) => {
           const fiveLabel = g.customLabels?.fiveH || "5-Hour Window";
           const weekLabel = g.customLabels?.weekly || "Weekly Window";
-          const fiveEl = this.renderPopoverBucket(fiveLabel, g.fiveH, mode, t, monoFont, nowMs);
-          const weekEl = this.renderPopoverBucket(weekLabel, g.weekly, mode, t, monoFont, nowMs);
+          const fiveKind = g.windowKinds?.fiveH || (/7d|week/i.test(fiveLabel) ? "weekly" : "fiveH");
+          const weekKind = g.windowKinds?.weekly || "weekly";
+          const fiveEl = this.renderPopoverBucket(
+            fiveLabel,
+            fiveKind,
+            g.fiveH,
+            mode,
+            pacingCfg,
+            pacingOn,
+            t,
+            monoFont,
+            nowMs
+          );
+          const weekEl = this.renderPopoverBucket(
+            weekLabel,
+            weekKind,
+            g.weekly,
+            mode,
+            pacingCfg,
+            pacingOn,
+            t,
+            monoFont,
+            nowMs
+          );
           return v_flex()
             .id(`quota-group-${idx}`)
             .w_full()
@@ -628,6 +1483,7 @@ export default class QuotaStatusLine extends View {
       .border_color(t.border)
       .items_center()
       .justify_between()
+      .gap(8)
       .child(
         div()
           .text_size(10.5)
@@ -635,20 +1491,46 @@ export default class QuotaStatusLine extends View {
           .child(`Updated ${formatTimeAgo(provider?.updatedAt || sharedState.lastRefreshAt, nowMs)}`)
       )
       .child(
-        div()
-          .id("quota-pop-refresh")
-          .text_size(10.5)
-          .font_medium()
-          .text_color(t.accent)
-          .cursor_pointer()
-          .hover((s) => s.text_color(t.foreground))
-          .on_click(() => run("partial-github-pr-status.refresh"))
-          .child(sharedState.refreshing ? "Refreshing…" : "Refresh now")
+        h_flex()
+          .items_center()
+          .gap(10)
+          .child(
+            div()
+              .id("quota-pop-pacing")
+              .text_size(10.5)
+              .font_medium()
+              .text_color(t.muted)
+              .cursor_pointer()
+              .hover((s) => s.text_color(t.foreground))
+              .on_click((_e, cx) => {
+                this.showPacingSettings = true;
+                cx.notify();
+              })
+              .child(pacingOn ? `Pacing (${pacingCfg.workdays.length}d)` : "Pacing (off)")
+          )
+          .child(
+            div()
+              .id("quota-pop-refresh")
+              .text_size(10.5)
+              .font_medium()
+              .text_color(t.accent)
+              .cursor_pointer()
+              .hover((s) => s.text_color(t.foreground))
+              .on_click(() => run("partial-github-pr-status.refresh"))
+              .child(sharedState.refreshing ? "Refreshing…" : "Refresh now")
+          )
       );
 
     return wrap([
       header(iconPath, iconColor, title, subtitle),
-      ...cards,
+      v_flex()
+        .id("quota-pop-cards")
+        .flex_1()
+        .min_h(0)
+        .w_full()
+        .overflow_y_scroll()
+        .gap(8)
+        .children(cards),
       footer,
     ]);
   }
@@ -665,14 +1547,19 @@ export default class QuotaStatusLine extends View {
     }
 
     const mode = metricMode();
+    const pacingCfg = readSharedPacingConfig();
+    const pacingOn = isPacingActive(pacingCfg);
     const monoFont = settings()?.font_family;
     const zoom = settings()?.zoom || 1;
     const logicalWidth = this.barWidthPx !== null ? this.barWidthPx / zoom : 1080;
     const opts = {
       mode,
-      barW: logicalWidth >= 820 ? 40 : 28,
-      showReset: logicalWidth >= 960,
-      compactLabel: logicalWidth < 760,
+      pacingCfg,
+      pacingOn,
+      barW: logicalWidth >= 840 ? 40 : 28,
+      showReset: logicalWidth >= 980,
+      showPaceDelta: logicalWidth >= 1260,
+      compactLabel: logicalWidth < 780,
     };
 
     const sidebarHidden = Boolean(findNode(layout(), "sidebar")?.hidden);
@@ -680,6 +1567,9 @@ export default class QuotaStatusLine extends View {
     const updatedLabel = formatTimeAgo(this.state.lastRefreshAt, nowMs);
     const metricWord = mode === "used" ? "used" : "remaining";
     const refreshTip = `Showing % ${metricWord} · Updated ${updatedLabel} · Click to refresh`;
+    const pacingTip = pacingOn
+      ? `Pacing: ${formatScheduleSummary(pacingCfg)} · 5h cap ${pacingCfg.fiveHTargetPct}% — click to configure`
+      : "Quota pacing is off — click to configure";
 
     return h_flex()
       .id("status-line-root")
@@ -711,8 +1601,7 @@ export default class QuotaStatusLine extends View {
               opts,
               t,
               monoFont,
-              nowMs,
-              cx
+              nowMs
             )
           )
           .child(
@@ -725,11 +1614,28 @@ export default class QuotaStatusLine extends View {
               opts,
               t,
               monoFont,
-              nowMs,
-              cx
+              nowMs
             )
           )
           .child(this.renderEmptySocket(t))
+      )
+      .child(
+        div()
+          .id("status-line-pacing")
+          .size(24)
+          .flex_none()
+          .flex()
+          .items_center()
+          .justify_center()
+          .rounded(6)
+          .text_color(pacingOn ? t.muted : t.dim)
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .accessibility_label("Configure 5h and weekly usage pacing")
+          .tooltip(pacingTip)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click(() => this.openSocketPopover("pacing"))
+          .child(svg("mods/partial-github-pr-status/sliders.svg").size(13))
       )
       .child(
         div()

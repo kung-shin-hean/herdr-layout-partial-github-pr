@@ -335,6 +335,7 @@ export async function fetchClaudeQuota() {
               fiveH: opus,
               weekly: sonnet,
               customLabels: { fiveH: "Opus (7d)", weekly: "Sonnet (7d)" },
+              windowKinds: { fiveH: "weekly", weekly: "weekly" },
             });
           }
 

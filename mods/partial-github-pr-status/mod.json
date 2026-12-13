@@ -12,6 +12,11 @@
       "title": "Refresh 5h & weekly quota",
       "command": "partial-github-pr-status.refresh",
       "words": "quota usage refresh antigravity claude 5h weekly"
+    },
+    {
+      "title": "Configure quota pacing",
+      "command": "partial-github-pr-status.pacing",
+      "words": "quota usage pacing budget workdays schedule 5h weekly"
     }
   ]
 }

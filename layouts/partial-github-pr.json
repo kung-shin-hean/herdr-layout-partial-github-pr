@@ -233,6 +233,22 @@
           "label": "Used %"
         }
       ]
+    },
+    "usage_pacing": {
+      "kind": "choice",
+      "label": "Quota pacing",
+      "description": "Show target pacing markers and overuse alerts on 5h and weekly quota bars.",
+      "default": "on",
+      "choices": [
+        {
+          "value": "on",
+          "label": "On"
+        },
+        {
+          "value": "off",
+          "label": "Off"
+        }
+      ]
     }
   },
   "titlebar": "none",

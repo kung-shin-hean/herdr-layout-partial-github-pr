@@ -1,7 +1,10 @@
 import { checking, shared, setShared } from "herdr";
+import { defaultPacingConfig, sanitizePacingConfig } from "./pacing.js";
 
 const CACHE_KEY = "partial-github-pr-status.cache.v1";
+const PACING_CONFIG_KEY = "partial-github-pr-status.pacing.v1";
 export const SHARED_STATE_KEY = "partial-github-pr-status.state";
+export const SHARED_PACING_KEY = "partial-github-pr-status.pacing";
 
 export function defaultState() {
   return {
@@ -79,4 +82,39 @@ export function publishSharedState(state) {
 
 export function readSharedState() {
   return shared(SHARED_STATE_KEY) || defaultState();
+}
+
+export function loadPacingConfig() {
+  if (checking()) return defaultPacingConfig();
+  try {
+    const fromShared = shared(SHARED_PACING_KEY);
+    if (fromShared && typeof fromShared === "object") {
+      return sanitizePacingConfig(fromShared);
+    }
+    const raw = localStorage.getItem(PACING_CONFIG_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return sanitizePacingConfig(parsed);
+    }
+  } catch {}
+  return defaultPacingConfig();
+}
+
+export function savePacingConfig(config) {
+  const clean = sanitizePacingConfig(config);
+  if (checking()) return clean;
+  try {
+    localStorage.setItem(PACING_CONFIG_KEY, JSON.stringify(clean));
+  } catch {}
+  setShared(SHARED_PACING_KEY, clean);
+  return clean;
+}
+
+export function readSharedPacingConfig() {
+  if (checking()) return defaultPacingConfig();
+  const fromShared = shared(SHARED_PACING_KEY);
+  if (fromShared && typeof fromShared === "object") {
+    return sanitizePacingConfig(fromShared);
+  }
+  return loadPacingConfig();
 }
