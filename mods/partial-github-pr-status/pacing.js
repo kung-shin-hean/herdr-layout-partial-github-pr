@@ -30,7 +30,38 @@ export function defaultPacingConfig() {
     fiveHTargetPct: 100,
     warnOverPct: 5,
     critOverPct: 15,
+    timeFormat: null,
+    timeFormatLayoutBase: null,
   };
+}
+
+export function normalizeTimeFormat(value, fallback = "24h") {
+  if (value === "12h" || value === "24h") return value;
+  return fallback;
+}
+
+export function resolveTimeFormat(config, layoutPref = "24h") {
+  const layoutFmt = normalizeTimeFormat(layoutPref, "24h");
+  if (!config || typeof config !== "object") return layoutFmt;
+  if (config.timeFormat === "12h" || config.timeFormat === "24h") {
+    if (
+      (config.timeFormatLayoutBase === "12h" || config.timeFormatLayoutBase === "24h") &&
+      config.timeFormatLayoutBase !== layoutFmt
+    ) {
+      return layoutFmt;
+    }
+    return config.timeFormat;
+  }
+  return layoutFmt;
+}
+
+export function buildTimeFormatPatch(nextFormat, layoutPref = "24h") {
+  const layoutFmt = normalizeTimeFormat(layoutPref, "24h");
+  const targetFmt = normalizeTimeFormat(nextFormat, layoutFmt);
+  if (targetFmt === layoutFmt) {
+    return { timeFormat: null, timeFormatLayoutBase: null };
+  }
+  return { timeFormat: targetFmt, timeFormatLayoutBase: layoutFmt };
 }
 
 function clamp(n, min, max) {
@@ -86,6 +117,14 @@ export function sanitizePacingConfig(raw) {
     Math.round(clamp(raw.critOverPct ?? base.critOverPct, 2, 80))
   );
 
+  const timeFormat =
+    raw.timeFormat === "12h" || raw.timeFormat === "24h" ? raw.timeFormat : null;
+  const timeFormatLayoutBase =
+    timeFormat !== null &&
+    (raw.timeFormatLayoutBase === "12h" || raw.timeFormatLayoutBase === "24h")
+      ? raw.timeFormatLayoutBase
+      : null;
+
   return {
     enabled,
     workdays,
@@ -96,6 +135,8 @@ export function sanitizePacingConfig(raw) {
     fiveHTargetPct,
     warnOverPct,
     critOverPct,
+    timeFormat,
+    timeFormatLayoutBase,
   };
 }
 
@@ -387,9 +428,26 @@ export function formatRate(num) {
   return capped.toFixed(1);
 }
 
-export function formatHour(h) {
+export function formatHour(h, timeFormat = "24h") {
   const clamped = Math.round(clamp(h, 0, 24));
+  if (timeFormat === "12h") {
+    const normalized = clamped % 24;
+    const period = normalized >= 12 ? "PM" : "AM";
+    const h12 = normalized % 12 === 0 ? 12 : normalized % 12;
+    return `${h12}:00 ${period}`;
+  }
   return `${String(clamped).padStart(2, "0")}:00`;
+}
+
+export function formatHourShort(h, timeFormat = "24h") {
+  const clamped = Math.round(clamp(h, 0, 24));
+  if (timeFormat === "12h") {
+    const normalized = clamped % 24;
+    const period = normalized >= 12 ? "PM" : "AM";
+    const h12 = normalized % 12 === 0 ? 12 : normalized % 12;
+    return `${h12} ${period}`;
+  }
+  return `${clamped}h`;
 }
 
 export function formatDurationShort(ms) {
@@ -418,10 +476,14 @@ export function formatPaceDeltaCompact(pacing) {
   return "0";
 }
 
-export function formatScheduleSummary(config) {
+export function formatScheduleSummary(config, timeFormat = "24h") {
   const cfg = sanitizePacingConfig(config);
   const daily = formatRate(effectiveDailyBudgetPct(cfg));
-  const hrs = cfg.useWorkHours ? ` · ${cfg.workStartHour}–${cfg.workEndHour}h` : "";
+  const hrs = cfg.useWorkHours
+    ? timeFormat === "12h"
+      ? ` · ${formatHourShort(cfg.workStartHour, "12h")}–${formatHourShort(cfg.workEndHour, "12h")}`
+      : ` · ${cfg.workStartHour}–${cfg.workEndHour}h`
+    : "";
   return `${cfg.workdays.length}d/wk · ${daily}%/d${hrs}`;
 }
 

@@ -16,7 +16,12 @@
     {
       "title": "Configure quota pacing",
       "command": "partial-github-pr-status.pacing",
-      "words": "quota usage pacing budget workdays schedule 5h weekly"
+      "words": "quota usage pacing budget workdays schedule time 12h 24h am pm 5h weekly"
+    },
+    {
+      "title": "Toggle quota time format (24h / 12h)",
+      "command": "partial-github-pr-status.toggle-time-format",
+      "words": "quota usage time format clock 24h 12h am pm 5h weekly"
     }
   ]
 }

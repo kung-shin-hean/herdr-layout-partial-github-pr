@@ -249,6 +249,22 @@
           "label": "Off"
         }
       ]
+    },
+    "usage_time_format": {
+      "kind": "choice",
+      "label": "Quota time format",
+      "description": "Show 5h and weekly reset times and work hours in 24-hour or 12-hour (AM/PM) format.",
+      "default": "24h",
+      "choices": [
+        {
+          "value": "24h",
+          "label": "24-hour"
+        },
+        {
+          "value": "12h",
+          "label": "12-hour (AM/PM)"
+        }
+      ]
     }
   },
   "titlebar": "none",

@@ -25,6 +25,7 @@ import {
 import {
   WEEKDAY_ORDER,
   WEEKLY_PRESETS,
+  buildTimeFormatPatch,
   combinedLevel,
   computeBucketPacing,
   defaultPacingConfig,
@@ -36,6 +37,7 @@ import {
   formatRate,
   formatScheduleSummary,
   formatTooltipPace,
+  resolveTimeFormat,
 } from "./pacing.js";
 import {
   loadCachedState,
@@ -109,6 +111,14 @@ function isPacingActive(pacingCfg) {
   return layoutOptions()?.usage_pacing !== "off" && pacingCfg?.enabled !== false;
 }
 
+function layoutTimeFormat() {
+  return layoutOptions()?.usage_time_format === "12h" ? "12h" : "24h";
+}
+
+function activeTimeFormat(pacingCfg) {
+  return resolveTimeFormat(pacingCfg, layoutTimeFormat());
+}
+
 function displayFraction(bucket, mode) {
   if (!bucket) return 0;
   return mode === "used" ? clamp01(bucket.used) : clamp01(bucket.remaining);
@@ -129,7 +139,7 @@ function sameDaySet(a, b) {
   return b.every((d) => setA.has(d));
 }
 
-function buildSocketTooltip(provider, mode, pacingCfg, pacingOn, nowMs) {
+function buildSocketTooltip(provider, mode, pacingCfg, pacingOn, nowMs, timeFormat = "24h") {
   if (!provider) return "Click for details";
   if (provider.status === "loading" && !provider.fiveH) {
     return `${provider.label}: fetching 5h & weekly quota…`;
@@ -155,7 +165,7 @@ function buildSocketTooltip(provider, mode, pacingCfg, pacingOn, nowMs) {
     const meta = [cd, weekPace].filter(Boolean).join(", ");
     parts.push(`Wk ${displayPercent(provider.weekly, mode)}% ${word}${meta ? ` (${meta})` : ""}`);
   }
-  const sched = pacingOn ? ` · ${formatScheduleSummary(pacingCfg)}` : "";
+  const sched = pacingOn ? ` · ${formatScheduleSummary(pacingCfg, timeFormat)}` : "";
   return `${provider.label} · ${parts.join(" · ")}${sched} — click for details`;
 }
 
@@ -178,12 +188,21 @@ export default class QuotaStatusLine extends View {
     this.agentRefreshTimer = null;
     this.inFlight = false;
     this.prevWorking = new Set();
+    this.lastLayoutTimeFormat = layoutTimeFormat();
     this.state = loadCachedState();
 
     if (checking()) return;
 
     publishSharedState(this.state);
-    savePacingConfig(loadPacingConfig());
+    const initialPacing = loadPacingConfig();
+    if (
+      initialPacing.timeFormatLayoutBase &&
+      initialPacing.timeFormatLayoutBase !== this.lastLayoutTimeFormat
+    ) {
+      savePacingConfig({ ...initialPacing, timeFormat: null, timeFormatLayoutBase: null });
+    } else {
+      savePacingConfig(initialPacing);
+    }
     this.startTimers(cx);
     this.listenCommands(cx);
     this.refreshAll(cx);
@@ -217,6 +236,36 @@ export default class QuotaStatusLine extends View {
     this.tickTimer = null;
   }
 
+  setTimeFormat(nextFormat, cx) {
+    const current = readSharedPacingConfig();
+    savePacingConfig({
+      ...current,
+      ...buildTimeFormatPatch(nextFormat, layoutTimeFormat()),
+    });
+    cx?.notify();
+  }
+
+  toggleTimeFormat(cx) {
+    const current = readSharedPacingConfig();
+    const next = activeTimeFormat(current) === "12h" ? "24h" : "12h";
+    this.setTimeFormat(next, cx);
+  }
+
+  syncLayoutTimeFormat(cx) {
+    const layoutFmt = layoutTimeFormat();
+    if (this.lastLayoutTimeFormat === layoutFmt) return;
+    this.lastLayoutTimeFormat = layoutFmt;
+    const cur = readSharedPacingConfig();
+    if (cur.timeFormat !== null) {
+      cx.spawn(async () => {
+        const latest = readSharedPacingConfig();
+        if (latest.timeFormat !== null) {
+          savePacingConfig({ ...latest, timeFormat: null, timeFormatLayoutBase: null });
+        }
+      });
+    }
+  }
+
   listenCommands(cx) {
     cx.spawn(async (cx) => {
       while (true) {
@@ -226,6 +275,11 @@ export default class QuotaStatusLine extends View {
           this.refreshAll(cx);
         } else if (cmd === "pacing" || cmd === "partial-github-pr-status.pacing") {
           this.openSocketPopover("pacing");
+        } else if (
+          cmd === "toggle-time-format" ||
+          cmd === "partial-github-pr-status.toggle-time-format"
+        ) {
+          this.toggleTimeFormat(cx);
         }
       }
     });
@@ -317,7 +371,7 @@ export default class QuotaStatusLine extends View {
     let width = 384;
     let height = 220;
     if (socketKey === "pacing") {
-      height = 496;
+      height = 548;
     } else if (socketKey === "antigravity") {
       const groupCount = Math.max(1, this.state.antigravity?.groups?.length || 2);
       height = Math.min(520, Math.max(330, 114 + groupCount * 172));
@@ -426,8 +480,8 @@ export default class QuotaStatusLine extends View {
   }
 
   renderActiveSocket(id, iconPath, iconColor, label, provider, opts, t, monoFont, nowMs) {
-    const { mode, showReset, compactLabel, pacingCfg, pacingOn } = opts;
-    const tip = buildSocketTooltip(provider, mode, pacingCfg, pacingOn, nowMs);
+    const { mode, showReset, compactLabel, pacingCfg, pacingOn, timeFormat } = opts;
+    const tip = buildSocketTooltip(provider, mode, pacingCfg, pacingOn, nowMs, timeFormat);
     const shownLabel = compactLabel && id === "antigravity" ? "Agy" : label;
     const hasData = Boolean(provider?.fiveH || provider?.weekly);
 
@@ -521,7 +575,7 @@ export default class QuotaStatusLine extends View {
       .child(div().text_size(11).font_medium().truncate().child("Slot 3 · Empty"));
   }
 
-  renderPopoverBucket(title, windowKind, bucket, mode, pacingCfg, pacingOn, t, monoFont, nowMs) {
+  renderPopoverBucket(title, windowKind, bucket, mode, pacingCfg, pacingOn, timeFormat, t, monoFont, nowMs) {
     if (!bucket) return null;
     const trackW = 326;
     const pacing = pacingOn ? computeBucketPacing(windowKind, bucket, pacingCfg, nowMs) : null;
@@ -531,7 +585,7 @@ export default class QuotaStatusLine extends View {
     const col = levelColor(bucket.remaining, pacing, pacingOn, t);
     const metricWord = mode === "used" ? "used" : "remaining";
     const cd = formatCountdown(bucket.resetsAt, nowMs);
-    const localReset = formatLocalReset(bucket.resetsAt, nowMs);
+    const localReset = formatLocalReset(bucket.resetsAt, nowMs, timeFormat);
     const resetLine = cd ? `Resets in ${cd} · ${localReset}` : localReset;
 
     const expFrac = pacingOn ? expectedFraction(pacing, mode) : null;
@@ -671,6 +725,7 @@ export default class QuotaStatusLine extends View {
 
   renderPacingSettingsPopover(t, close, header, wrap, monoFont) {
     const cfg = readSharedPacingConfig();
+    const timeFmt = activeTimeFormat(cfg);
     const layoutOff = layoutOptions()?.usage_pacing === "off";
     const autoDaily = 100 / Math.max(1, cfg.workdays.length);
     const activeDaily = effectiveDailyBudgetPct(cfg);
@@ -699,7 +754,7 @@ export default class QuotaStatusLine extends View {
     const canGoBack = this.popoverSocket && this.popoverSocket !== "pacing";
     const subtitle = layoutOff
       ? "Disabled in Layout Options (Quota pacing: Off)"
-      : formatScheduleSummary(cfg);
+      : formatScheduleSummary(cfg, timeFmt);
 
     const masterRow = h_flex()
       .w_full()
@@ -739,6 +794,44 @@ export default class QuotaStatusLine extends View {
           .child(
             this.renderSegmentPill("pace-toggle-off", "Off", !cfg.enabled, (_e, cx) =>
               update({ enabled: false }, cx), t
+            )
+          )
+      );
+
+    const timeFormatRow = h_flex()
+      .w_full()
+      .px(10)
+      .py(8)
+      .rounded(8)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
+      .items_center()
+      .justify_between()
+      .gap(8)
+      .child(
+        v_flex()
+          .gap(1)
+          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("Time format"))
+          .child(
+            div()
+              .text_size(10)
+              .text_color(t.dim)
+              .child("Reset times & work hours (e.g. 14:30 vs 2:30 PM)")
+          )
+      )
+      .child(
+        h_flex()
+          .gap(4)
+          .flex_none()
+          .child(
+            this.renderSegmentPill("pace-time-24h", "24h", timeFmt === "24h", (_e, cx) =>
+              this.setTimeFormat("24h", cx), t
+            )
+          )
+          .child(
+            this.renderSegmentPill("pace-time-12h", "12h AM/PM", timeFmt === "12h", (_e, cx) =>
+              this.setTimeFormat("12h", cx), t
             )
           )
       );
@@ -998,14 +1091,14 @@ export default class QuotaStatusLine extends View {
                     )
                     .child(
                       div()
-                        .min_w(36)
+                        .min_w(timeFmt === "12h" ? 56 : 36)
                         .flex()
                         .justify_center()
                         .text_size(10.5)
                         .font_semibold()
                         .text_color(t.foreground)
                         .when(Boolean(monoFont), (e) => e.font_family(monoFont))
-                        .child(formatHour(cfg.workStartHour))
+                        .child(formatHour(cfg.workStartHour, timeFmt))
                     )
                     .child(
                       this.renderStepButton(
@@ -1041,14 +1134,14 @@ export default class QuotaStatusLine extends View {
                     )
                     .child(
                       div()
-                        .min_w(36)
+                        .min_w(timeFmt === "12h" ? 56 : 36)
                         .flex()
                         .justify_center()
                         .text_size(10.5)
                         .font_semibold()
                         .text_color(t.foreground)
                         .when(Boolean(monoFont), (e) => e.font_family(monoFont))
-                        .child(formatHour(cfg.workEndHour))
+                        .child(formatHour(cfg.workEndHour, timeFmt))
                     )
                     .child(
                       this.renderStepButton(
@@ -1282,6 +1375,7 @@ export default class QuotaStatusLine extends View {
         .overflow_y_scroll()
         .gap(8)
         .child(masterRow)
+        .child(timeFormatRow)
         .child(weeklyCard)
         .child(fiveHCard)
         .child(thresholdsCard),
@@ -1297,6 +1391,7 @@ export default class QuotaStatusLine extends View {
     const sharedState = readSharedState();
     const pacingCfg = readSharedPacingConfig();
     const pacingOn = isPacingActive(pacingCfg);
+    const timeFmt = activeTimeFormat(pacingCfg);
     const socket = this.popoverSocket;
 
     const header = (iconPath, iconColor, title, subtitle) =>
@@ -1424,6 +1519,7 @@ export default class QuotaStatusLine extends View {
             mode,
             pacingCfg,
             pacingOn,
+            timeFmt,
             t,
             monoFont,
             nowMs
@@ -1435,6 +1531,7 @@ export default class QuotaStatusLine extends View {
             mode,
             pacingCfg,
             pacingOn,
+            timeFmt,
             t,
             monoFont,
             nowMs
@@ -1496,6 +1593,28 @@ export default class QuotaStatusLine extends View {
           .gap(10)
           .child(
             div()
+              .id("quota-pop-time-format")
+              .px(5)
+              .py(1)
+              .rounded(4)
+              .bg(t.raised)
+              .border_1()
+              .border_color(t.border)
+              .text_size(10)
+              .font_medium()
+              .text_color(t.muted)
+              .cursor_pointer()
+              .hover((s) => s.border_color(t.dim).text_color(t.foreground))
+              .tooltip(
+                timeFmt === "12h"
+                  ? "12-hour (AM/PM) time — click to switch to 24-hour"
+                  : "24-hour time — click to switch to 12-hour (AM/PM)"
+              )
+              .on_click((_e, cx) => this.toggleTimeFormat(cx))
+              .child(timeFmt === "12h" ? "12h" : "24h")
+          )
+          .child(
+            div()
               .id("quota-pop-pacing")
               .text_size(10.5)
               .font_medium()
@@ -1543,12 +1662,14 @@ export default class QuotaStatusLine extends View {
       if (window()?.visible !== false && !this.pollTimer) {
         this.startTimers(cx);
       }
+      this.syncLayoutTimeFormat(cx);
       this.trackAgents(cx);
     }
 
     const mode = metricMode();
     const pacingCfg = readSharedPacingConfig();
     const pacingOn = isPacingActive(pacingCfg);
+    const timeFmt = activeTimeFormat(pacingCfg);
     const monoFont = settings()?.font_family;
     const zoom = settings()?.zoom || 1;
     const logicalWidth = this.barWidthPx !== null ? this.barWidthPx / zoom : 1080;
@@ -1556,6 +1677,7 @@ export default class QuotaStatusLine extends View {
       mode,
       pacingCfg,
       pacingOn,
+      timeFormat: timeFmt,
       barW: logicalWidth >= 840 ? 40 : 28,
       showReset: logicalWidth >= 980,
       showPaceDelta: logicalWidth >= 1260,
@@ -1568,7 +1690,7 @@ export default class QuotaStatusLine extends View {
     const metricWord = mode === "used" ? "used" : "remaining";
     const refreshTip = `Showing % ${metricWord} · Updated ${updatedLabel} · Click to refresh`;
     const pacingTip = pacingOn
-      ? `Pacing: ${formatScheduleSummary(pacingCfg)} · 5h cap ${pacingCfg.fiveHTargetPct}% — click to configure`
+      ? `Pacing: ${formatScheduleSummary(pacingCfg, timeFmt)} · 5h cap ${pacingCfg.fiveHTargetPct}% — click to configure`
       : "Quota pacing is off — click to configure";
 
     return h_flex()

@@ -33,7 +33,7 @@ The layout inherits the user's Herdr theme, fonts, and dark/light appearance (`b
     1. **Antigravity socket** (`surface` framed capsule, `border` 1px, 7px radius): `agy` icon, inline `5h` and `Wk` progress bars (`40px`, color-coded `ansi2` / `working` / `ansi1` with vertical expected-pace marker ticks and wide-screen overuse deltas), tabular monospace percentage, and reset countdown (`2h 1m`, `6d 21h`). Fetches `agy usage --json`; clicking opens a contextual popup showing both `Gemini Models` and `Claude and GPT models` buckets with pace status pills (`Over +14%`, `On pace`, `12% under`), target vs safe remaining pace guidance, and exact local reset times.
     2. **Claude socket** (`surface` framed capsule): Claude starburst icon and inline `5h` / `Wk` progress bars with pacing markers + countdowns fetched from standalone Claude Code OAuth (`https://api.anthropic.com/api/oauth/usage` via macOS Keychain `Claude Code-credentials` or `~/.claude/.credentials.json`, falling back gracefully to `~/.claude/.statusline-usage-cache`). Clicking opens a contextual popup with full window details, pacing guidance, and breakdown.
     3. **Slot 3 · Empty** (minimal dashed capsule, `border_dashed()`): reserved 3rd socket maintaining Rule-of-3 visual balance for a future provider. Clicking opens a reserved-slot popover.
-    4. **Usage Pacing Configuration** (sliders button, provider popover footer link, or command palette `"Configure quota pacing"`): interactive popover to toggle pacing, pick quick weekly presets (`4d`–`7d`), toggle active workdays (`Mon`–`Sun`, defaulting to `Mon–Fri` = `20%/day`), override a custom daily budget %, optionally enable daily work hours (`09:00–18:00`, pausing weekly pace outside work hours), set the 5-hour target cap (`20%–100%`), and tune overuse warning/critical thresholds.
+    4. **Usage Pacing Configuration** (sliders button, provider popover footer link, or command palette `"Configure quota pacing"`): interactive popover to toggle pacing, switch time display between `24h` and `12h AM/PM` (also toggleable via the `24h`/`12h` pill in provider detail popovers, `Quota time format` in Settings > Look, or command palette `"Toggle quota time format (24h / 12h)"`), pick quick weekly presets (`4d`–`7d`), toggle active workdays (`Mon`–`Sun`, defaulting to `Mon–Fri` = `20%/day`), override a custom daily budget %, optionally enable daily work hours (`09:00–18:00` / `9:00 AM–6:00 PM`, pausing weekly pace outside work hours), set the 5-hour target cap (`20%–100%`), and tune overuse warning/critical thresholds.
 
 ## How it behaves
 
@@ -98,6 +98,7 @@ Layout options in `layouts/partial-github-pr.json`:
 - `helpers`: choice (`show`, `folded`; default `show`).
 - `usage_metric`: choice (`remaining`, `used`; default `remaining`) for the 5h & weekly quota status line.
 - `usage_pacing`: choice (`on`, `off`; default `on`) to show or hide 5h & weekly pacing markers and overuse indicators.
+- `usage_time_format`: choice (`24h`, `12h`; default `24h`) to display 5h & weekly reset times and work hours in 24-hour or 12-hour (AM/PM) format.
 
 ### Mods and props
 
@@ -112,7 +113,7 @@ Layout options in `layouts/partial-github-pr.json`:
   - `state.js`: per-`root::branch` persistence in `localStorage` (`partial-github-pr.reviews.v1`, capped at 40 entries), global AI review config persistence (`partial-github-pr.ai-config.v1`), global `Hide ignored` toggle persistence (`partial-github-pr.hide-ignored.v1`, defaults to `true`), global Markdown view mode persistence (`partial-github-pr.md-view.v1`, defaults to `"preview"`), and badge sync to `shared("partial-github-pr.badge")`.
 - **`mods/partial-github-pr-tabs/`** (no props; opens itself as a popup with `{ hidden }` for overflow tabs):
   - `main.js` and `sidebar.js`: tab strip cloned from `sheet-tabs`, adding the `PR` toggle button with live badge from `shared("partial-github-pr.badge")`.
-- **`mods/partial-github-pr-status/`** (no props; opens itself as a popup with `{ popoverSocket }` for socket details or pacing settings; palette entries for `layout.toggle { id: "status-line" }`, `partial-github-pr-status.refresh`, and `partial-github-pr-status.pacing`):
+- **`mods/partial-github-pr-status/`** (no props; opens itself as a popup with `{ popoverSocket }` for socket details or pacing settings; palette entries for `layout.toggle { id: "status-line" }`, `partial-github-pr-status.refresh`, `partial-github-pr-status.pacing`, and `partial-github-pr-status.toggle-time-format`):
   - `main.js`: Rule-of-3 bottom status bar (Antigravity framed capsule, standalone Claude Code framed capsule, minimal dashed empty Slot 3, plus pacing config and refresh buttons), expected-pace tick markers & urgency-aware coloring, responsive countdown/delta display, agent-completion debounced refresh, detail popup overlay, and interactive pacing configuration popover.
   - `pacing.js`: Pure 5h and weekly pacing engine supporting configurable active weekdays (e.g. Mon–Fri = 5d → 20%/day), optional daily work-hour windows, custom daily budget % override, 5h target budget cap, safe remaining pace & depletion projections, and overuse status classification.
   - `providers.js`: `agy usage --json` parser, standalone Claude Code OAuth (`https://api.anthropic.com/api/oauth/usage`) + Keychain/credentials/cache fallback loader, and reset countdown/local-time formatters.
@@ -122,7 +123,7 @@ Layout options in `layouts/partial-github-pr.json`:
 
 - **`herdr` functions:** `spaces`, `panes`, `agents`, `focused`, `checking`, `run`, `notify`, `exec`, `hc`, `readTextFile`, `watchFolder`, `theme`, `settings`, `window`, `props`, `layout`, `layoutOptions`, `shared`, `setShared`, `openOverlay`, `closeOverlay`, `nextCommand`.
 - **App commands called:** `layout.toggle`, `layout.show`, `layout.hide`, `layout.select`, `layout.resize`, `agent.focus`, `pane.focus`, `tab.select`, `tab.move`, `tab.rename`, `tab.close`, `tab.next`, `tab.prev`, `window.minimize`, `window.maximize`, `window.close`.
-- **Mod commands handled (`nextCommand`):** `partial-github-pr.focus`, `partial-github-pr.refresh`, `partial-github-pr.ai-review`, `partial-github-pr-status.refresh`, `partial-github-pr-status.pacing`.
+- **Mod commands handled (`nextCommand`):** `partial-github-pr.focus`, `partial-github-pr.refresh`, `partial-github-pr.ai-review`, `partial-github-pr-status.refresh`, `partial-github-pr-status.pacing`, `partial-github-pr-status.toggle-time-format`.
 - **Programs run:** `git` (on the active space's machine via `exec(..., { cwd, on })`), `agy` (headless `--mode plan --effort high|xhigh --output-format json --json-schema ...` via `exec`), and `hc send <terminal> <text>` (via `hc(...)`).
 - **Art:**
   - `mods/partial-github-pr/`: `preview.svg` (144×92 layout thumbnail), `pr.svg`, `sparkle.svg`, `check.svg`, `changes.svg`, `comment.svg`, `file.svg`, `eye.svg`, `copy.svg`, `refresh.svg`, `chevron-down.svg`, `chevron-right.svg`, `x.svg`.

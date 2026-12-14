@@ -34,14 +34,25 @@ export function formatCountdown(isoStr, nowMs = Date.now()) {
   return `${Math.max(1, mins)}m`;
 }
 
-export function formatLocalReset(isoStr, nowMs = Date.now()) {
+export function formatClockTime(date, timeFormat = "24h") {
+  const hours = date.getHours();
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  if (timeFormat === "12h") {
+    const period = hours >= 12 ? "PM" : "AM";
+    const h12 = hours % 12 === 0 ? 12 : hours % 12;
+    return `${h12}:${mm} ${period}`;
+  }
+  const hh = String(hours).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+export function formatLocalReset(isoStr, nowMs = Date.now(), timeFormat = "24h") {
   if (!isoStr) return "Full (no active reset)";
   const target = Date.parse(isoStr);
   if (!Number.isFinite(target)) return "Unknown reset";
   const d = new Date(target);
   const now = new Date(nowMs);
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
+  const timeStr = formatClockTime(d, timeFormat);
   const sameDay =
     d.getFullYear() === now.getFullYear() &&
     d.getMonth() === now.getMonth() &&
@@ -51,11 +62,11 @@ export function formatLocalReset(isoStr, nowMs = Date.now()) {
     d.getFullYear() === tomorrow.getFullYear() &&
     d.getMonth() === tomorrow.getMonth() &&
     d.getDate() === tomorrow.getDate();
-  if (sameDay) return `Today ${hh}:${mm}`;
-  if (isTomorrow) return `Tomorrow ${hh}:${mm}`;
+  if (sameDay) return `Today ${timeStr}`;
+  if (isTomorrow) return `Tomorrow ${timeStr}`;
   const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
   const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-  return `${days[d.getDay()]} ${months[d.getMonth()]} ${d.getDate()}, ${hh}:${mm}`;
+  return `${days[d.getDay()]} ${months[d.getMonth()]} ${d.getDate()}, ${timeStr}`;
 }
 
 export function formatTimeAgo(ts, nowMs = Date.now()) {
