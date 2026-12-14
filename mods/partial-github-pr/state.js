@@ -166,8 +166,8 @@ function writeStore(store) {
   } catch {}
 }
 
-export function reviewKey(root, branch) {
-  return `${root || ""}::${branch || ""}`;
+export function reviewKey(root, branch, isDetached = false) {
+  return `${root || ""}::${isDetached ? "HEAD" : branch || ""}`;
 }
 
 export function emptyReview() {

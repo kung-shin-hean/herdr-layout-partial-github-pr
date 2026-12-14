@@ -20,6 +20,44 @@ function git(root, on, args) {
   return exec("git", [...READ, ...args], { cwd: root, on });
 }
 
+function normalizePath(p) {
+  if (!p) return null;
+  const isAbs = p.startsWith("/");
+  const parts = p.split("/");
+  const out = [];
+  for (const part of parts) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (out.length > 0 && out[out.length - 1] !== "..") out.pop();
+      else if (!isAbs) out.push("..");
+    } else {
+      out.push(part);
+    }
+  }
+  return (isAbs ? "/" : "") + out.join("/");
+}
+
+function resolveGitPath(root, raw) {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("/") || /^[A-Za-z]:[\\/]/.test(trimmed)) {
+    return trimmed.startsWith("/") ? normalizePath(trimmed) : trimmed;
+  }
+  return normalizePath(`${root}/${trimmed}`);
+}
+
+function isUnmergedXY(xy) {
+  return (
+    xy === "DD" ||
+    xy === "AU" ||
+    xy === "UD" ||
+    xy === "UA" ||
+    xy === "DU" ||
+    xy === "AA" ||
+    xy === "UU"
+  );
+}
+
 function unquoteGitPath(line) {
   if (line.length >= 2 && line.startsWith('"') && line.endsWith('"')) {
     return line.slice(1, -1).replace(/\\(["\\tnr])/g, (_, ch) => {
@@ -76,18 +114,46 @@ export function humanizeTitle(branch, repoName, commits, isWorktreeOnly) {
   return `${repoName || "Repository"} — local changes`;
 }
 
-async function detectBaseBranch(root, on, branch, branches) {
+async function pickFresherRef(root, on, localRef, remoteRef) {
+  const res = await git(root, on, ["rev-list", "--left-right", "--count", `${localRef}...${remoteRef}`]).catch(
+    () => null
+  );
+  if (res?.code === 0 && res.stdout.trim()) {
+    const [localOnly, remoteOnly] = res.stdout
+      .trim()
+      .split(/\s+/)
+      .map((n) => Number.parseInt(n, 10) || 0);
+    // In linked worktrees, local main often lags behind origin/main because main is checked out elsewhere.
+    if (remoteOnly > 0 && localOnly === 0) return remoteRef;
+  }
+  return localRef;
+}
+
+async function detectBaseBranch(root, on, branch, branches, remoteBranches = []) {
   // 1. Check origin/HEAD symbolic ref
   const sym = await git(root, on, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).catch(() => null);
   if (sym?.code === 0) {
     const ref = sym.stdout.trim();
     const short = ref.replace(/^origin\//, "");
-    if (branches.includes(short)) return short;
+    if (branches.includes(short)) {
+      if (branch !== short && ref && ref !== short && remoteBranches.includes(ref)) {
+        return pickFresherRef(root, on, short, ref);
+      }
+      return short;
+    }
     if (ref) return ref;
   }
-  // 2. Check common default branches
+  // 2. Check common default branches (preferring fresher origin/<base> when on a feature/worktree branch)
   for (const candidate of ["main", "master", "develop", "trunk"]) {
-    if (branches.includes(candidate)) return candidate;
+    const hasLocal = branches.includes(candidate);
+    const remoteRef = `origin/${candidate}`;
+    const hasRemote = remoteBranches.includes(remoteRef);
+    if (hasLocal && hasRemote) {
+      if (branch !== candidate) return pickFresherRef(root, on, candidate, remoteRef);
+      return candidate;
+    }
+    if (hasLocal) return candidate;
+    if (hasRemote) return remoteRef;
   }
   for (const candidate of ["origin/main", "origin/master"]) {
     const ok = await git(root, on, ["rev-parse", "--verify", "--quiet", candidate]).catch(() => null);
@@ -96,65 +162,155 @@ async function detectBaseBranch(root, on, branch, branches) {
   return branch || "HEAD";
 }
 
+function buildBaseOptions(base, branch, branches, remoteBranches) {
+  const options = [];
+  const seen = new Set();
+  const add = (ref) => {
+    if (!ref || ref === "HEAD" || seen.has(ref)) return;
+    seen.add(ref);
+    options.push(ref);
+  };
+
+  add(base);
+  for (const name of ["main", "master", "develop", "trunk"]) {
+    if (branches.includes(name)) add(name);
+    const remote = `origin/${name}`;
+    if (remoteBranches.includes(remote)) add(remote);
+  }
+  for (const b of branches) {
+    if (b === branch) continue;
+    add(b);
+    if (options.length >= 16) break;
+  }
+  return options;
+}
+
 export async function loadRepoPR(cwd, on, { baseOverride, modeOverride } = {}) {
-  const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
+  const top = await exec("git", [...READ, "rev-parse", "--show-toplevel"], { cwd, on });
   if (top.code !== 0) {
     return { error: "Not a git repository" };
   }
   const root = top.stdout.trim();
   const repoName = root.split("/").filter(Boolean).pop() || root;
 
-  const [branchRes, headRes, branchesRes, statusRes] = await Promise.all([
+  const [
+    branchRes,
+    headRes,
+    branchesRes,
+    remoteBranchesRes,
+    statusRes,
+    gitDirsRes,
+    mergeHeadRes,
+    originRes,
+  ] = await Promise.all([
     git(root, on, ["branch", "--show-current"]),
     git(root, on, ["rev-parse", "--verify", "--quiet", "HEAD"]),
     git(root, on, ["for-each-ref", "--format=%(refname:short)", "refs/heads"]),
+    git(root, on, ["for-each-ref", "--format=%(refname:short)", "refs/remotes/origin"]),
     git(root, on, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]),
+    git(root, on, ["rev-parse", "--git-dir", "--git-common-dir"]),
+    git(root, on, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]),
+    git(root, on, ["remote", "get-url", "origin"]),
   ]);
 
+  const gitDirLines = gitDirsRes.code === 0 ? gitDirsRes.stdout.trim().split("\n") : [];
+  const gitDir = resolveGitPath(root, gitDirLines[0]);
+  const gitCommonDir = resolveGitPath(root, gitDirLines[1]) || gitDir;
+  const isLinkedWorktree = Boolean(gitDir && gitCommonDir && gitDir !== gitCommonDir);
+  const mergeInProgress = mergeHeadRes.code === 0;
+  const hasOriginRemote = originRes.code === 0;
+
   const hasHead = headRes.code === 0;
-  const branch = branchRes.stdout.trim() || (hasHead ? headRes.stdout.trim().slice(0, 7) : "unborn");
+  const rawBranch = branchRes.stdout.trim();
+  const isDetached = hasHead && !rawBranch;
+  const branch = rawBranch || (hasHead ? headRes.stdout.trim().slice(0, 7) : "unborn");
   const branches = branchesRes.code === 0
     ? branchesRes.stdout.split("\n").map((s) => s.trim()).filter(Boolean)
     : [];
+  const remoteBranches = remoteBranchesRes.code === 0
+    ? remoteBranchesRes.stdout
+        .split("\n")
+        .map((s) => s.trim())
+        .filter((s) => s && s !== "origin" && s !== "origin/HEAD")
+    : [];
 
-  let base = baseOverride && baseOverride !== "__auto__" ? baseOverride : await detectBaseBranch(root, on, branch, branches);
+  let base =
+    baseOverride && baseOverride !== "__auto__"
+      ? baseOverride
+      : await detectBaseBranch(root, on, branch, branches, remoteBranches);
   if (base && base !== "HEAD") {
     const valid = await git(root, on, ["rev-parse", "--verify", "--quiet", base]).catch(() => null);
-    if (valid?.code !== 0) base = await detectBaseBranch(root, on, branch, branches);
+    if (valid?.code !== 0) base = await detectBaseBranch(root, on, branch, branches, remoteBranches);
   }
 
+  const baseOptions = buildBaseOptions(base, branch, branches, remoteBranches);
   const sameBranch = !hasHead || !base || base === branch || base === "HEAD";
-  const effectiveMode = modeOverride === "worktree" || sameBranch ? "worktree" : "branch";
+  let effectiveMode = modeOverride === "worktree" || sameBranch ? "worktree" : "branch";
 
   let diffRef = "HEAD";
   let mergeBase = null;
   let commits = [];
+  let aheadCount = 0;
+  let behindCount = 0;
 
-  if (effectiveMode === "branch" && hasHead && base) {
-    const mbRes = await git(root, on, ["merge-base", base, "HEAD"]).catch(() => null);
-    if (mbRes?.code === 0 && mbRes.stdout.trim()) {
-      mergeBase = mbRes.stdout.trim();
-      diffRef = mergeBase;
-      const logRes = await git(root, on, ["log", "--max-count=30", "--format=%h%x09%s%x09%cr", `${mergeBase}..HEAD`]);
-      if (logRes.code === 0 && logRes.stdout.trim()) {
-        commits = logRes.stdout.trim().split("\n").map((line) => {
-          const [sha, subject, when] = line.split("\t");
-          return { sha, subject: subject || "", when: when || "" };
-        });
+  if (hasHead && base && !sameBranch) {
+    const [mbRes, countsRes] = await Promise.all([
+      effectiveMode === "branch"
+        ? git(root, on, ["merge-base", base, "HEAD"]).catch(() => null)
+        : Promise.resolve(null),
+      git(root, on, ["rev-list", "--left-right", "--count", `${base}...HEAD`]).catch(() => null),
+    ]);
+
+    if (countsRes?.code === 0 && countsRes.stdout.trim()) {
+      const [behind, ahead] = countsRes.stdout
+        .trim()
+        .split(/\s+/)
+        .map((n) => Number.parseInt(n, 10) || 0);
+      behindCount = behind;
+      aheadCount = ahead;
+    }
+
+    if (effectiveMode === "branch") {
+      if (mbRes?.code === 0 && mbRes.stdout.trim()) {
+        mergeBase = mbRes.stdout.trim();
+        diffRef = mergeBase;
+        const logRes = await git(root, on, [
+          "log",
+          "--max-count=30",
+          "--format=%h%x09%s%x09%cr",
+          `${mergeBase}..HEAD`,
+        ]);
+        if (logRes.code === 0 && logRes.stdout.trim()) {
+          commits = logRes.stdout.trim().split("\n").map((line) => {
+            const [sha, subject, when] = line.split("\t");
+            return { sha, subject: subject || "", when: when || "" };
+          });
+        }
+      } else {
+        effectiveMode = "worktree";
       }
     }
   }
 
-  // Gather untracked & working-tree status
+  // Gather untracked, dirty tracked, and conflicted files
   const statusEntries = statusRes.code === 0 ? statusRes.stdout.split("\0").filter(Boolean) : [];
   const untracked = new Set();
   const dirtyMap = new Map();
+  const conflictedSet = new Set();
   for (const entry of statusEntries) {
     const xy = entry.slice(0, 2);
     const filePath = entry.slice(3);
-    if (xy === "??") untracked.add(filePath);
-    else dirtyMap.set(filePath, xy);
+    if (!filePath) continue;
+    if (xy === "??") {
+      // Skip nested git repos / unignored worktree directories reported with trailing "/"
+      if (!filePath.endsWith("/")) untracked.add(filePath);
+    } else {
+      dirtyMap.set(filePath, xy);
+      if (isUnmergedXY(xy)) conflictedSet.add(filePath);
+    }
   }
+  const conflictedFiles = Array.from(conflictedSet).sort((a, b) => a.localeCompare(b));
+  const dirtyTrackedCount = dirtyMap.size;
 
   // Gather diff stats & status against diffRef (includes both branch commits + working tree!)
   const filesMap = new Map();
@@ -164,6 +320,20 @@ export async function loadRepoPR(cwd, on, { baseOverride, modeOverride } = {}) {
       git(root, on, ["diff", diffRef, "--name-status", "-z", "--no-renames"]),
     ]);
 
+    const numstatMap = new Map();
+    if (numRes.code === 0) {
+      for (const entry of numRes.stdout.split("\0").filter(Boolean)) {
+        const [a, d, ...rest] = entry.split("\t");
+        if (!rest.length) continue;
+        const filePath = rest.join("\t");
+        numstatMap.set(filePath, {
+          add: Number(a) || 0,
+          del: Number(d) || 0,
+          binary: a === "-",
+        });
+      }
+    }
+
     if (nameStatusRes.code === 0) {
       const parts = nameStatusRes.stdout.split("\0");
       for (let i = 0; i + 1 < parts.length; i += 2) {
@@ -171,36 +341,53 @@ export async function loadRepoPR(cwd, on, { baseOverride, modeOverride } = {}) {
         const filePath = parts[i + 1];
         if (!st || !filePath) continue;
         const code = st[0];
+        const isConflicted = conflictedSet.has(filePath);
+        // With diff.autoRefreshIndex=false, stat-only (mtime) changes show as M in --name-status
+        // while --numstat omits them because content/mode are identical. Filter those ghosts out.
+        if (numRes.code === 0 && code === "M" && !numstatMap.has(filePath) && !isConflicted) {
+          continue;
+        }
+        const stat = numstatMap.get(filePath);
         filesMap.set(filePath, {
           path: filePath,
-          status: code === "A" || code === "D" || code === "M" || code === "U" ? code : "M",
-          add: 0,
-          del: 0,
-          binary: false,
+          status: isConflicted
+            ? "U"
+            : code === "A" || code === "D" || code === "M" || code === "U"
+            ? code
+            : "M",
+          add: stat?.add ?? 0,
+          del: stat?.del ?? 0,
+          binary: stat?.binary ?? false,
           fresh: false,
           dirty: dirtyMap.has(filePath),
         });
       }
     }
 
-    if (numRes.code === 0) {
-      for (const entry of numRes.stdout.split("\0").filter(Boolean)) {
-        const [a, d, ...rest] = entry.split("\t");
-        if (!rest.length) continue;
-        const filePath = rest.join("\t");
-        const existing = filesMap.get(filePath) ?? {
+    for (const [filePath, stat] of numstatMap.entries()) {
+      if (filesMap.has(filePath)) continue;
+      filesMap.set(filePath, {
+        path: filePath,
+        status: conflictedSet.has(filePath) ? "U" : "M",
+        add: stat.add,
+        del: stat.del,
+        binary: stat.binary,
+        fresh: false,
+        dirty: dirtyMap.has(filePath),
+      });
+    }
+
+    for (const filePath of conflictedSet) {
+      if (!filesMap.has(filePath)) {
+        filesMap.set(filePath, {
           path: filePath,
-          status: "M",
+          status: "U",
           add: 0,
           del: 0,
           binary: false,
           fresh: false,
-          dirty: dirtyMap.has(filePath),
-        };
-        existing.add = Number(a) || 0;
-        existing.del = Number(d) || 0;
-        existing.binary = a === "-";
-        filesMap.set(filePath, existing);
+          dirty: true,
+        });
       }
     }
   } else {
@@ -256,21 +443,122 @@ export async function loadRepoPR(cwd, on, { baseOverride, modeOverride } = {}) {
 
   return {
     root,
+    gitDir,
+    gitCommonDir,
+    isLinkedWorktree,
     repoName,
     branch,
+    isDetached,
     base,
     branches,
+    baseOptions,
+    hasOriginRemote,
     hasHead,
     diffRef: hasHead ? diffRef : null,
     mergeBase,
     effectiveMode,
     sameBranch,
+    aheadCount,
+    behindCount,
+    dirtyTrackedCount,
+    mergeInProgress,
+    conflictedFiles,
     commits,
     files,
     limited,
     title: humanizeTitle(branch, repoName, commits, effectiveMode === "worktree"),
     error: null,
   };
+}
+
+export async function fetchOriginBase(root, on, base) {
+  if (!root) return { ok: false, error: "No repository loaded." };
+  const branchName = base && base !== "HEAD" ? base.replace(/^origin\//, "") : "";
+  const args = ["-c", "credential.interactive=never", "fetch", "--no-tags", "origin"];
+  if (branchName && !branchName.startsWith("-")) args.push(branchName);
+  const res = await exec("git", args, { cwd: root, on, timeout: 30_000 });
+  if (res.code !== 0) {
+    const detail = (res.stderr || res.stdout || `git fetch failed (exit ${res.code})`).trim();
+    return { ok: false, error: detail.split("\n").slice(-2).join(" · ").slice(0, 220) };
+  }
+  return { ok: true, ref: branchName ? `origin/${branchName}` : "origin" };
+}
+
+export async function mergeBaseIntoBranch(root, on, base) {
+  if (!root || !base || base === "HEAD" || base.startsWith("-")) {
+    return { status: "error", error: "Invalid base branch to merge." };
+  }
+
+  const mergeHead = await git(root, on, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).catch(() => null);
+  if (mergeHead?.code === 0) {
+    return {
+      status: "merge_in_progress",
+      error: "A merge is already in progress. Resolve conflicts or abort the merge first.",
+    };
+  }
+
+  const dirtyRes = await git(root, on, [
+    "status",
+    "--porcelain=v1",
+    "-z",
+    "--no-renames",
+    "--untracked-files=no",
+  ]).catch(() => null);
+  if (dirtyRes?.code === 0 && dirtyRes.stdout.split("\0").some(Boolean)) {
+    return {
+      status: "dirty",
+      error: "Commit or stash uncommitted changes before updating this branch.",
+    };
+  }
+
+  const valid = await git(root, on, ["rev-parse", "--verify", "--quiet", `${base}^{commit}`]).catch(() => null);
+  if (valid?.code !== 0) {
+    return { status: "error", error: `Base ref '${base}' could not be resolved.` };
+  }
+
+  const res = await exec("git", ["merge", "--no-edit", base], { cwd: root, on, timeout: 60_000 });
+  if (res.code === 0) {
+    const out = (res.stdout || "").trim();
+    if (/already up[- ]to[- ]date/i.test(out)) {
+      return { status: "up_to_date", message: `Branch is already up to date with ${base}.` };
+    }
+    return { status: "merged", message: `Merged ${base} into current branch.` };
+  }
+
+  const afterMergeHead = await git(root, on, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).catch(
+    () => null
+  );
+  if (afterMergeHead?.code === 0) {
+    const conflictRes = await git(root, on, ["diff", "--name-only", "--diff-filter=U", "-z"]).catch(() => null);
+    const conflicts =
+      conflictRes?.code === 0
+        ? conflictRes.stdout.split("\0").filter(Boolean).sort((a, b) => a.localeCompare(b))
+        : [];
+    return {
+      status: "conflict",
+      conflicts,
+      error:
+        conflicts.length > 0
+          ? `Merge conflicts in ${conflicts.length} file${conflicts.length === 1 ? "" : "s"}.`
+          : "Merge paused due to conflicts.",
+    };
+  }
+
+  const detail = (res.stderr || res.stdout || `git merge failed (exit ${res.code})`).trim();
+  return {
+    status: "error",
+    error: detail.split("\n").slice(-3).join(" · ").slice(0, 240),
+  };
+}
+
+export async function abortMerge(root, on) {
+  if (!root) return { ok: false, error: "No repository loaded." };
+  const res = await exec("git", ["merge", "--abort"], { cwd: root, on, timeout: 30_000 });
+  if (res.code !== 0) {
+    const detail = (res.stderr || res.stdout || `git merge --abort failed (exit ${res.code})`).trim();
+    return { ok: false, error: detail.split("\n").slice(-2).join(" · ").slice(0, 220) };
+  }
+  return { ok: true, error: null };
 }
 
 export function parseDiffRows(lines, lang = "plain") {

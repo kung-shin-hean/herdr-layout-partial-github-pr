@@ -15,7 +15,14 @@ import {
   layoutOptions,
   nextCommand,
 } from "herdr";
-import { loadRepoPR, loadFileDiff, loadFileContent } from "./git.js";
+import {
+  loadRepoPR,
+  loadFileDiff,
+  loadFileContent,
+  fetchOriginBase,
+  mergeBaseIntoBranch,
+  abortMerge,
+} from "./git.js";
 import { detectLanguage, tokenColor } from "./highlight.js";
 import { isMarkdownFile, parseMarkdown, computeChangedLines } from "./markdown.js";
 import {
@@ -39,7 +46,12 @@ import {
   loadMdPreviewMode,
   saveMdPreviewMode,
 } from "./state.js";
-import { resolveTarget, buildReviewPrompt, dispatchReviewToAgent } from "./agent.js";
+import {
+  resolveTarget,
+  buildReviewPrompt,
+  buildConflictResolvePrompt,
+  dispatchReviewToAgent,
+} from "./agent.js";
 import {
   FALLBACK_AGY_MODELS,
   groupAgyModels,
@@ -203,6 +215,10 @@ export default class PartialGithubPR extends View {
     this.copiedBlockId = null;
     this.loading = false;
     this.sending = false;
+    this.updatingBranch = false;
+    this.fetchingBase = false;
+    this.abortingMerge = false;
+    this.refreshSeq = 0;
     this.notice = null;
     this.noticeLevel = "info";
     this.draftLine = null; // { file, rowId, line, oldLine, kind, code }
@@ -376,8 +392,19 @@ export default class PartialGithubPR extends View {
     return this.repoKey ? this.aiRuns.get(this.repoKey) ?? null : null;
   }
 
+  cancelWatches(context) {
+    if (!context) return;
+    if (Array.isArray(context.watches)) {
+      for (const w of context.watches) w.pending?.cancel?.();
+      context.watches = null;
+      context.watchKey = null;
+    }
+    context.watch?.pending?.cancel?.();
+    context.watch = null;
+  }
+
   async close() {
-    this.context?.watch?.pending?.cancel?.();
+    this.cancelWatches(this.context);
     this.pollTask?.cancel?.();
     const pending = Array.from(this.aiRuns.values());
     this.aiRuns.clear();
@@ -417,25 +444,38 @@ export default class PartialGithubPR extends View {
     this.lastTargetStatus = status;
   }
 
-  watch(root, context, cx) {
-    if (context.on || context.watch?.root === root) return;
-    context.watch?.pending?.cancel?.();
-    const watch = { root };
-    context.watch = watch;
-    cx.spawn(async (cx) => {
-      try {
-        while (this.context === context && context.watch === watch) {
-          watch.pending = watchFolder(root);
-          const changed = await watch.pending;
-          if (changed.length && context.watch === watch && this.isCurrent(context)) {
-            context.dirtyAt = Date.now() + 250;
-            this.refreshIfDue(cx);
-          }
-        }
-      } catch {
-        if (context.watch === watch) context.watch = null;
+  watch(repo, context, cx) {
+    if (context.on || !repo?.root) return;
+    const paths = [repo.root];
+    if (repo.isLinkedWorktree) {
+      if (repo.gitDir && !paths.includes(repo.gitDir)) paths.push(repo.gitDir);
+      if (repo.gitCommonDir) {
+        const refsDir = `${repo.gitCommonDir}/refs`;
+        if (!paths.includes(refsDir)) paths.push(refsDir);
       }
-    });
+    }
+    const watchKey = paths.join("\0");
+    if (context.watchKey === watchKey && Array.isArray(context.watches)) return;
+    this.cancelWatches(context);
+    const watches = paths.map((path) => ({ path, pending: null }));
+    context.watches = watches;
+    context.watchKey = watchKey;
+    for (const entry of watches) {
+      cx.spawn(async (cx) => {
+        try {
+          while (this.context === context && context.watches === watches) {
+            entry.pending = watchFolder(entry.path);
+            const changed = await entry.pending;
+            if (changed.length && context.watches === watches && this.isCurrent(context)) {
+              context.dirtyAt = Date.now() + 250;
+              this.refreshIfDue(cx);
+            }
+          }
+        } catch {
+          entry.pending = null;
+        }
+      });
+    }
   }
 
   isCurrent(context) {
@@ -459,8 +499,8 @@ export default class PartialGithubPR extends View {
     const nextKey = locationKey();
     const visiting = nextKey !== this.context?.key;
     if (visiting) {
-      this.context?.watch?.pending?.cancel?.();
-      this.context = { key: nextKey, on: loc.on, dirtyAt: 0, pollAt: 0 };
+      this.cancelWatches(this.context);
+      this.context = { key: nextKey, on: loc.on, dirtyAt: 0, pollAt: 0, seq: 0 };
       this.repo = null;
       this.selectedFile = null;
       this.diffRows = [];
@@ -476,6 +516,9 @@ export default class PartialGithubPR extends View {
       this.notice = null;
       this.reactionNote = null;
       this.loading = false;
+      this.updatingBranch = false;
+      this.fetchingBase = false;
+      this.abortingMerge = false;
     }
     const context = this.context;
     const now = Date.now();
@@ -485,6 +528,8 @@ export default class PartialGithubPR extends View {
       return;
     }
     if (this.loading && !force) return;
+    const seq = ++this.refreshSeq;
+    context.seq = seq;
     context.dirtyAt = 0;
     context.pollAt = now + 10000;
     this.loading = true;
@@ -496,7 +541,7 @@ export default class PartialGithubPR extends View {
           modeOverride: this.review?.modeOverride,
         };
         const result = await loadRepoPR(loc.cwd, loc.on, overrides);
-        if (!this.isCurrent(context)) return;
+        if (!this.isCurrent(context) || context.seq !== seq) return;
 
         if (result.error) {
           this.repo = result;
@@ -507,7 +552,7 @@ export default class PartialGithubPR extends View {
           return;
         }
 
-        const nextRepoKey = reviewKey(result.root, result.branch);
+        const nextRepoKey = reviewKey(result.root, result.branch, result.isDetached);
         if (nextRepoKey !== this.repoKey) {
           this.repoKey = nextRepoKey;
           this.review = loadReview(nextRepoKey);
@@ -520,7 +565,7 @@ export default class PartialGithubPR extends View {
               baseOverride: this.review.baseOverride,
               modeOverride: this.review.modeOverride,
             });
-            if (!this.isCurrent(context)) return;
+            if (!this.isCurrent(context) || context.seq !== seq) return;
             this.repo = reloaded;
           } else {
             this.repo = result;
@@ -529,11 +574,11 @@ export default class PartialGithubPR extends View {
           this.repo = result;
         }
 
-        this.watch(this.repo.root, context, cx);
+        this.watch(this.repo, context, cx);
         if (this.repo.root && this.repo.root !== this.repoReviewInstructionRoot) {
           this.repoReviewInstructionRoot = this.repo.root;
           const repoInstr = await loadRepoReviewInstruction(this.repo.root, context.on);
-          if (!this.isCurrent(context)) return;
+          if (!this.isCurrent(context) || context.seq !== seq) return;
           this.repoReviewInstruction = repoInstr;
         }
         const files = this.visibleBaseFiles();
@@ -559,13 +604,13 @@ export default class PartialGithubPR extends View {
           this.mdDoc = null;
         }
       } catch (err) {
-        if (this.isCurrent(context)) {
+        if (this.isCurrent(context) && context.seq === seq) {
           this.repo = { error: String(err) };
           this.diffRows = [];
           this.mdDoc = null;
         }
       } finally {
-        if (this.context === context) {
+        if (this.context === context && context.seq === seq) {
           this.loading = false;
           context.pollAt = Date.now() + 10000;
         }
@@ -767,6 +812,177 @@ export default class PartialGithubPR extends View {
     cx.notify();
   }
 
+  updateBranch(cx) {
+    if (checking() || this.updatingBranch || this.abortingMerge || !this.repo || this.repo.error) return;
+    if (this.repo.sameBranch || !this.repo.base || this.repo.base === "HEAD") return;
+    const context = this.context;
+    const root = this.repo.root;
+    const base = this.repo.base;
+    const branch = this.repo.branch;
+
+    this.updatingBranch = true;
+    this.basePickerOpen = false;
+    this.notice = null;
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const res = await mergeBaseIntoBranch(root, context?.on, base);
+        if (!this.isCurrent(context)) return;
+
+        if (res.status === "merged") {
+          this.notice = res.message;
+          this.noticeLevel = "success";
+          notify({
+            title: "Branch updated",
+            body: `Merged ${base} into ${branch}.`,
+            level: "success",
+          });
+          this.refresh(cx, true);
+        } else if (res.status === "up_to_date") {
+          this.notice = res.message;
+          this.noticeLevel = "info";
+          this.refresh(cx, true);
+        } else if (res.status === "dirty" || res.status === "merge_in_progress") {
+          this.notice = res.error;
+          this.noticeLevel = "warning";
+          this.refresh(cx, true);
+        } else if (res.status === "conflict") {
+          this.notice = `${res.error} Resolve with agent or abort merge.`;
+          this.noticeLevel = "warning";
+          notify({
+            title: "Merge conflicts",
+            body: res.error,
+            level: "warning",
+          });
+          this.refresh(cx, true);
+        } else {
+          this.notice = `Update branch failed: ${res.error}`;
+          this.noticeLevel = "error";
+          notify({
+            title: "Update branch failed",
+            body: res.error,
+            level: "error",
+          });
+        }
+      } catch (err) {
+        if (this.isCurrent(context)) {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.notice = `Update branch failed: ${msg}`;
+          this.noticeLevel = "error";
+        }
+      } finally {
+        this.updatingBranch = false;
+        cx.notify();
+      }
+    });
+  }
+
+  abortBranchMerge(cx) {
+    if (checking() || this.abortingMerge || this.updatingBranch || !this.repo?.root) return;
+    const context = this.context;
+    const root = this.repo.root;
+
+    this.abortingMerge = true;
+    this.notice = null;
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const res = await abortMerge(root, context?.on);
+        if (!this.isCurrent(context)) return;
+        if (res.ok) {
+          this.notice = "Merge aborted — branch restored.";
+          this.noticeLevel = "info";
+          this.refresh(cx, true);
+        } else {
+          this.notice = `Abort merge failed: ${res.error}`;
+          this.noticeLevel = "error";
+        }
+      } catch (err) {
+        if (this.isCurrent(context)) {
+          this.notice = `Abort merge failed: ${err}`;
+          this.noticeLevel = "error";
+        }
+      } finally {
+        this.abortingMerge = false;
+        cx.notify();
+      }
+    });
+  }
+
+  resolveConflictsWithAgent(cx) {
+    if (checking() || this.sending || !this.repo || this.repo.error) return;
+    const { target } = resolveTarget(this.selectedTarget);
+    const conflicts = this.repo.conflictedFiles ?? [];
+    const prompt = buildConflictResolvePrompt({ repo: this.repo, conflicts });
+
+    if (!target) {
+      cx.write_to_clipboard(prompt);
+      this.notice = "No terminal target found — conflict prompt copied to clipboard.";
+      this.noticeLevel = "warning";
+      cx.notify();
+      return;
+    }
+
+    this.sending = true;
+    this.notice = null;
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        await dispatchReviewToAgent(target.address, prompt);
+        this.notice = `Sent merge conflict resolution request to ${target.name} (${target.address}).`;
+        this.noticeLevel = "info";
+        notify({
+          title: "Conflict resolution sent",
+          body: `Asked ${target.name} to resolve ${conflicts.length || "merge"} conflict${conflicts.length === 1 ? "" : "s"}.`,
+          level: "info",
+        });
+      } catch (err) {
+        cx.write_to_clipboard(prompt);
+        this.notice = `Could not send to ${target.address} (${err}). Conflict prompt copied to clipboard.`;
+        this.noticeLevel = "error";
+      } finally {
+        this.sending = false;
+        cx.notify();
+      }
+    });
+  }
+
+  fetchBase(cx) {
+    if (checking() || this.fetchingBase || !this.repo?.root) return;
+    const context = this.context;
+    const root = this.repo.root;
+    const base = this.repo.base;
+
+    this.fetchingBase = true;
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const res = await fetchOriginBase(root, context?.on, base);
+        if (!this.isCurrent(context)) return;
+        if (res.ok) {
+          this.notice = `Fetched latest ${res.ref}.`;
+          this.noticeLevel = "info";
+          this.refresh(cx, true);
+        } else {
+          this.notice = `Fetch failed: ${res.error}`;
+          this.noticeLevel = "warning";
+        }
+      } catch (err) {
+        if (this.isCurrent(context)) {
+          this.notice = `Fetch failed: ${err}`;
+          this.noticeLevel = "warning";
+        }
+      } finally {
+        this.fetchingBase = false;
+        cx.notify();
+      }
+    });
+  }
+
   openDraftForRow(filePath, row, cx) {
     if (this.draftLine && this.draftLine.file === filePath && this.draftLine.rowId === row.id) {
       this.draftLine = null;
@@ -951,7 +1167,8 @@ export default class PartialGithubPR extends View {
 
     const context = this.context;
     const repoSnapshot = this.repo;
-    const repoKeySnapshot = this.repoKey || reviewKey(repoSnapshot.root, repoSnapshot.branch);
+    const repoKeySnapshot =
+      this.repoKey || reviewKey(repoSnapshot.root, repoSnapshot.branch, repoSnapshot.isDetached);
     const typedTimeout = (this.aiTimeoutInput.value() || "").trim();
     const timeoutMinutes = /^\d+$/.test(typedTimeout)
       ? sanitizeAiTimeoutMinutes(typedTimeout, this.aiConfig.timeoutMinutes)
@@ -1240,7 +1457,7 @@ export default class PartialGithubPR extends View {
       .child("Open");
   }
 
-  renderHeader(t, stop) {
+  renderHeader(t, target, stop) {
     const repo = this.repo;
     const files = this.visibleBaseFiles();
     const filteredFiles = filterFiles(files, this.extFilter, this.filterQuery);
@@ -1457,6 +1674,149 @@ export default class PartialGithubPR extends View {
               .child(div().flex_none().text_size(11).font_medium().text_color(t.ansi2).child(`+${totalAdd}`))
               .child(div().flex_none().text_size(11).font_medium().text_color(t.ansi1).child(`−${totalDel}`))
           )
+      )
+      // Merge conflict banner (when a merge is in progress)
+      .when(Boolean(repo && !repo.error && repo.mergeInProgress), (el) => {
+        const conflictCount = repo.conflictedFiles?.length ?? 0;
+        const conflictLabel =
+          conflictCount > 0
+            ? `Merge conflicts in ${conflictCount} file${conflictCount === 1 ? "" : "s"}`
+            : "Merge in progress";
+        return el.child(
+          h_flex()
+            .mt(2)
+            .px(8)
+            .py(5)
+            .gap(6)
+            .items_center()
+            .rounded(7)
+            .bg(alpha(t.ansi1, "18"))
+            .border_1()
+            .border_color(alpha(t.ansi1, "55"))
+            .on_mouse_down("left", stop)
+            .child(div().size(6).flex_none().rounded(3).bg(t.ansi1))
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .truncate()
+                .text_size(11)
+                .font_medium()
+                .text_color(t.foreground)
+                .child(conflictLabel)
+            )
+            .child(
+              h_flex()
+                .id("pr-conflict-resolve")
+                .h(22)
+                .px(7)
+                .flex_none()
+                .items_center()
+                .rounded(5)
+                .border_1()
+                .border_color(alpha(t.accent, "66"))
+                .bg(alpha(t.accent, "20"))
+                .text_size(10.5)
+                .font_semibold()
+                .text_color(t.accent)
+                .hover((s) => s.bg(alpha(t.accent, "30")))
+                .cursor_pointer()
+                .tooltip(
+                  target
+                    ? `Send conflicted files to ${target.name} to resolve and finish the merge`
+                    : "Copy conflict resolution prompt to clipboard"
+                )
+                .on_click((_e, cx) => this.resolveConflictsWithAgent(cx))
+                .child(target ? "Resolve with agent" : "Copy prompt")
+            )
+            .child(
+              h_flex()
+                .id("pr-conflict-abort")
+                .h(22)
+                .px(7)
+                .flex_none()
+                .items_center()
+                .rounded(5)
+                .border_1()
+                .border_color(alpha(t.ansi1, "55"))
+                .bg(t.raised)
+                .text_size(10.5)
+                .text_color(t.ansi1)
+                .hover((s) => s.bg(alpha(t.ansi1, "24")))
+                .cursor_pointer()
+                .tooltip("Run git merge --abort and restore branch state")
+                .on_click((_e, cx) => this.abortBranchMerge(cx))
+                .child(this.abortingMerge ? "Aborting…" : "Abort")
+            )
+        );
+      })
+      // Out-of-date branch bar (GitHub-style Update branch)
+      .when(
+        Boolean(
+          repo &&
+            !repo.error &&
+            !repo.mergeInProgress &&
+            repo.effectiveMode === "branch" &&
+            !repo.sameBranch &&
+            (repo.behindCount ?? 0) > 0
+        ),
+        (el) => {
+          const dirty = (repo.dirtyTrackedCount ?? 0) > 0;
+          const behind = repo.behindCount;
+          const updateTooltip = dirty
+            ? `Commit or stash ${repo.dirtyTrackedCount} uncommitted change${
+                repo.dirtyTrackedCount === 1 ? "" : "s"
+              } before merging ${repo.base}`
+            : `Merge ${repo.base} into ${repo.branch} (git merge --no-edit ${repo.base})`;
+          return el.child(
+            h_flex()
+              .mt(2)
+              .px(8)
+              .py(5)
+              .gap(6)
+              .items_center()
+              .rounded(7)
+              .bg(alpha(t.blocked, "14"))
+              .border_1()
+              .border_color(alpha(t.blocked, "44"))
+              .on_mouse_down("left", stop)
+              .child(div().size(6).flex_none().rounded(3).bg(t.blocked))
+              .child(
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .truncate()
+                  .text_size(11)
+                  .text_color(t.foreground)
+                  .child(`↓${behind} commit${behind === 1 ? "" : "s"} behind ${repo.base}`)
+              )
+              .child(
+                h_flex()
+                  .id("pr-update-branch")
+                  .h(22)
+                  .px(8)
+                  .gap(4)
+                  .flex_none()
+                  .items_center()
+                  .rounded(5)
+                  .border_1()
+                  .border_color(dirty ? t.border : alpha(t.blocked, "66"))
+                  .bg(dirty ? t.raised : alpha(t.blocked, "24"))
+                  .text_size(10.5)
+                  .font_semibold()
+                  .text_color(dirty ? t.dim : t.foreground)
+                  .when(!this.updatingBranch, (btn) =>
+                    btn.hover((s) => s.bg(dirty ? t.hover : alpha(t.blocked, "36"))).cursor_pointer()
+                  )
+                  .tooltip(updateTooltip)
+                  .on_click((_e, cx) => this.updateBranch(cx))
+                  .when(this.updatingBranch, (btn) =>
+                    btn.child(svg("mods/workspace-chrome/spinner.svg").size(10).text_color(t.working).spin(900))
+                  )
+                  .child(this.updatingBranch ? "Updating…" : "Update branch")
+              )
+          );
+        }
       )
       // Optional inline AI Review config popover
       .when(this.aiPopoverOpen, (el) =>
@@ -1847,8 +2207,10 @@ export default class PartialGithubPR extends View {
         )
       )
       // Optional inline base/mode picker
-      .when(this.basePickerOpen && Boolean(repo && !repo.error), (el) =>
-        el.child(
+      .when(this.basePickerOpen && Boolean(repo && !repo.error), (el) => {
+        const branchModeActive = repo.effectiveMode === "branch";
+        const baseChoices = repo.baseOptions?.length ? repo.baseOptions : repo.branches ?? [];
+        return el.child(
           v_flex()
             .mt(2)
             .p(8)
@@ -1857,6 +2219,7 @@ export default class PartialGithubPR extends View {
             .bg(t.surface)
             .border_1()
             .border_color(t.border)
+            .on_mouse_down("left", stop)
             .child(
               h_flex()
                 .gap(6)
@@ -1871,8 +2234,8 @@ export default class PartialGithubPR extends View {
                     .rounded(5)
                     .text_size(11)
                     .cursor_pointer()
-                    .bg(this.review.modeOverride !== "worktree" ? t.selected : t.raised)
-                    .text_color(this.review.modeOverride !== "worktree" ? t.foreground : t.muted)
+                    .bg(branchModeActive ? t.selected : t.raised)
+                    .text_color(branchModeActive ? t.foreground : t.muted)
                     .hover((s) => s.bg(t.hover))
                     .on_click((_e, cx) => this.setBaseOrMode({ modeOverride: "auto" }, cx))
                     .child("Branch + working tree")
@@ -1886,14 +2249,42 @@ export default class PartialGithubPR extends View {
                     .rounded(5)
                     .text_size(11)
                     .cursor_pointer()
-                    .bg(this.review.modeOverride === "worktree" ? t.selected : t.raised)
-                    .text_color(this.review.modeOverride === "worktree" ? t.foreground : t.muted)
+                    .bg(!branchModeActive ? t.selected : t.raised)
+                    .text_color(!branchModeActive ? t.foreground : t.muted)
                     .hover((s) => s.bg(t.hover))
                     .on_click((_e, cx) => this.setBaseOrMode({ modeOverride: "worktree" }, cx))
                     .child("Working tree only")
                 )
+                .child(div().flex_1())
+                .when(Boolean(repo.hasOriginRemote), (row) =>
+                  row.child(
+                    h_flex()
+                      .id("pr-fetch-origin")
+                      .h(22)
+                      .px(7)
+                      .gap(4)
+                      .flex_none()
+                      .items_center()
+                      .rounded(5)
+                      .border_1()
+                      .border_color(t.border)
+                      .bg(t.raised)
+                      .text_size(10.5)
+                      .text_color(t.muted)
+                      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                      .cursor_pointer()
+                      .tooltip(`Fetch latest ${repo.base ? repo.base.replace(/^origin\//, "") : "origin"} from origin`)
+                      .on_click((_e, cx) => this.fetchBase(cx))
+                      .child(
+                        this.fetchingBase
+                          ? svg("mods/workspace-chrome/spinner.svg").size(10).text_color(t.working).spin(900)
+                          : svg("mods/partial-github-pr/refresh.svg").size(10)
+                      )
+                      .child(this.fetchingBase ? "Fetching…" : "Fetch")
+                  )
+                )
             )
-            .when((repo?.branches?.length ?? 0) > 0, (box) =>
+            .when(baseChoices.length > 0, (box) =>
               box.child(
                 h_flex()
                   .gap(4)
@@ -1901,8 +2292,8 @@ export default class PartialGithubPR extends View {
                   .items_center()
                   .child(div().text_size(11).text_color(t.dim).mr(2).child("Base:"))
                   .children(
-                    repo.branches.slice(0, 8).map((b) => {
-                      const active = repo.base === b && this.review.modeOverride !== "worktree";
+                    baseChoices.map((b) => {
+                      const active = repo.base === b && branchModeActive;
                       return h_flex()
                         .id(`base-${b}`)
                         .h(20)
@@ -1922,8 +2313,37 @@ export default class PartialGithubPR extends View {
                   )
               )
             )
-        )
-      );
+            .when(Boolean(repo.isLinkedWorktree || (!repo.sameBranch && (repo.aheadCount > 0 || repo.behindCount > 0))), (box) =>
+              box.child(
+                h_flex()
+                  .gap(6)
+                  .items_center()
+                  .when(Boolean(repo.isLinkedWorktree), (row) =>
+                    row.child(
+                      div()
+                        .px(5)
+                        .py(1)
+                        .rounded(4)
+                        .bg(alpha(t.accent, "1c"))
+                        .border_1()
+                        .border_color(alpha(t.accent, "44"))
+                        .text_size(10)
+                        .text_color(t.accent)
+                        .child("Linked worktree")
+                    )
+                  )
+                  .when(!repo.sameBranch, (row) =>
+                    row.child(
+                      div()
+                        .text_size(10.5)
+                        .text_color(t.dim)
+                        .child(`↑${repo.aheadCount ?? 0} ahead · ↓${repo.behindCount ?? 0} behind ${repo.base}`)
+                    )
+                  )
+              )
+            )
+        );
+      });
   }
 
   renderAgentStrip(t, target, targets, stop) {
@@ -2379,7 +2799,9 @@ export default class PartialGithubPR extends View {
                   .child(
                     repo?.effectiveMode === "worktree"
                       ? `Reviewing uncommitted changes on ${repo.branch} (${files.length} file${files.length === 1 ? "" : "s"}).`
-                      : `Merging ${commits.length} commit${commits.length === 1 ? "" : "s"} + working tree from ${repo?.branch || "HEAD"} into ${repo?.base || "main"}.`
+                      : `Merging ${commits.length} commit${commits.length === 1 ? "" : "s"} + working tree from ${repo?.branch || "HEAD"} into ${repo?.base || "main"}${
+                          (repo?.behindCount ?? 0) > 0 ? ` (${repo.behindCount} behind ${repo.base})` : ""
+                        }.`
                   )
               )
               .when(commits.length > 0, (card) =>
@@ -4401,7 +4823,7 @@ export default class PartialGithubPR extends View {
           }
         }
       })
-      .child(this.renderHeader(t, stop))
+      .child(this.renderHeader(t, target, stop))
       .child(this.renderAgentStrip(t, target, targets, stop))
       .child(this.renderTabs(t, stop))
       .child(this.tab === "conversation" ? this.renderConversationTab(t) : this.renderFilesTab(t, stop))

@@ -120,6 +120,32 @@ export function buildReviewPrompt({ verdict, repo, summary, comments }) {
   return lines.join("\n");
 }
 
+export function buildConflictResolvePrompt({ repo, conflicts }) {
+  const branch = repo?.branch || "current branch";
+  const base = repo?.base || "main";
+  const files = Array.isArray(conflicts) ? conflicts.filter(Boolean) : [];
+  const lines = [
+    `[PR Update Branch: MERGE CONFLICTS] Merging \`${base}\` into \`${branch}\``,
+    "",
+    `A git merge of \`${base}\` into \`${branch}\` is currently in progress in \`${repo?.root || "this repository"}\` with conflicts.`,
+  ];
+
+  if (files.length > 0) {
+    lines.push("");
+    lines.push("Conflicted files:");
+    files.forEach((f, i) => {
+      const safeFile = String(f).replace(/[`\r\n]+/g, "").trim();
+      if (safeFile) lines.push(`${i + 1}. \`${safeFile}\``);
+    });
+  }
+
+  lines.push("");
+  lines.push(
+    "Please resolve the merge conflicts preserving the intended behavior of both branches, stage the resolved files, and finish the merge commit."
+  );
+  return lines.join("\n");
+}
+
 export async function dispatchReviewToAgent(targetAddress, promptText) {
   const res = await hc(["send", targetAddress, promptText]);
   if (res.code !== 0) {
