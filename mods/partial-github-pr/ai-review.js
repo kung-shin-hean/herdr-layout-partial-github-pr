@@ -1,9 +1,214 @@
-import { exec, readTextFile } from "herdr";
+import { exec, readTextFile, window as herdrWindow } from "herdr";
 import { loadFileDiff } from "./git.js";
+import { DEFAULT_AI_TIMEOUT_MINUTES, sanitizeAiTimeoutMinutes } from "./state.js";
 
 const MAX_DIFF_CHARS = 48000;
 const MAX_INSTRUCTION_CHARS = 12000;
 const MAX_INLINE_FILES = 60;
+const HERDR_EXEC_MAX_TIMEOUT_MS = 600_000; // 10 minutes (Herdr exec hard cap)
+const DETACHED_POLL_INTERVAL_MS = 1500;
+const DETACHED_LIVENESS_EVERY_TICKS = 7; // ~10.5s
+
+const DETACHED_LAUNCH_SCRIPT = `
+base="\${TMPDIR:-/tmp}"
+base="\${base%/}"
+dir=$(mktemp -d "\${base}/herdr-agy-review.XXXXXX") || exit 1
+(
+  trap '' HUP
+  "$@" </dev/null >"$dir/stdout" 2>"$dir/stderr" &
+  child=$!
+  printf '%s\\n' "$child" >"$dir/pid.tmp" && mv "$dir/pid.tmp" "$dir/pid"
+  wait "$child"
+  rc=$?
+  printf '%s\\n' "$rc" >"$dir/exit.tmp" && mv "$dir/exit.tmp" "$dir/exit"
+) </dev/null >/dev/null 2>&1 &
+wrapper=$!
+printf '%s\\n%s\\n' "$wrapper" "$dir"
+`;
+
+const DETACHED_KILL_SCRIPT = `
+dir="$1"
+wrapper="$2"
+child=""
+if [ -f "$dir/pid" ]; then
+  child=$(cat "$dir/pid" 2>/dev/null || true)
+fi
+if [ -n "$child" ]; then
+  pkill -TERM -P "$child" 2>/dev/null || true
+  kill -TERM "$child" 2>/dev/null || true
+fi
+if [ -n "$wrapper" ]; then
+  kill -TERM "$wrapper" 2>/dev/null || true
+fi
+sleep 0.15 2>/dev/null || true
+if [ -n "$child" ]; then
+  pkill -KILL -P "$child" 2>/dev/null || true
+  kill -KILL "$child" 2>/dev/null || true
+fi
+if [ -n "$wrapper" ]; then
+  kill -KILL "$wrapper" 2>/dev/null || true
+fi
+rm -rf "$dir" 2>/dev/null || true
+`;
+
+const DETACHED_READ_AND_CLEANUP_SCRIPT = `
+dir="$1"
+cat "$dir/stdout" 2>/dev/null || true
+cat "$dir/stderr" >&2 2>/dev/null || true
+rm -rf "$dir" 2>/dev/null || true
+`;
+
+const DETACHED_LIVENESS_SCRIPT = `
+dir="$1"
+wrapper="$2"
+if [ -f "$dir/exit" ]; then
+  echo done
+elif kill -0 "$wrapper" 2>/dev/null; then
+  echo alive
+elif [ -f "$dir/pid" ] && kill -0 "$(cat "$dir/pid" 2>/dev/null)" 2>/dev/null; then
+  echo alive
+elif [ -f "$dir/exit" ]; then
+  echo done
+else
+  echo dead
+fi
+`;
+
+function makeCancelledError() {
+  const err = new Error("AI review cancelled.");
+  err.cancelled = true;
+  return err;
+}
+
+export function createAiReviewController() {
+  const listeners = [];
+  const controller = {
+    cancelled: false,
+    onCancel(fn) {
+      if (typeof fn !== "function") return;
+      if (controller.cancelled) {
+        try {
+          fn();
+        } catch {}
+        return;
+      }
+      listeners.push(fn);
+    },
+    async cancel() {
+      if (controller.cancelled) return;
+      controller.cancelled = true;
+      const pending = [];
+      while (listeners.length > 0) {
+        const fn = listeners.pop();
+        try {
+          const res = fn();
+          if (res && typeof res.then === "function") pending.push(res);
+        } catch {}
+      }
+      if (pending.length > 0) {
+        await Promise.allSettled(pending);
+      }
+    },
+  };
+  return controller;
+}
+
+async function runAgyDetachedUnix({ args, cwd, on, timeoutMinutes, sleep, controller }) {
+  if (controller?.cancelled) throw makeCancelledError();
+
+  const launch = await exec("/bin/sh", ["-c", DETACHED_LAUNCH_SCRIPT, "_", "agy", ...args], {
+    cwd,
+    on,
+    timeout: 15_000,
+  });
+  if (launch.code !== 0) {
+    const detail = (launch.stderr || launch.stdout || `Failed to start agy (exit ${launch.code})`).trim();
+    throw new Error(detail.slice(0, 260));
+  }
+
+  const lines = (launch.stdout || "").trim().split("\n").map((s) => s.trim()).filter(Boolean);
+  const wrapperPid = lines[0] || "";
+  const runDir = lines[1] || "";
+  if (!/^\d+$/.test(wrapperPid) || !runDir) {
+    throw new Error("Could not initialize detached agy review runner.");
+  }
+
+  let cleanedUp = false;
+  let cleanupPromise = null;
+  const killAndCleanup = () => {
+    if (cleanedUp) return cleanupPromise || Promise.resolve();
+    cleanedUp = true;
+    cleanupPromise = exec("/bin/sh", ["-c", DETACHED_KILL_SCRIPT, "_", runDir, wrapperPid], {
+      on,
+      timeout: 10_000,
+    }).catch(() => null);
+    return cleanupPromise;
+  };
+
+  controller?.onCancel(killAndCleanup);
+  if (controller?.cancelled) {
+    await killAndCleanup();
+    throw makeCancelledError();
+  }
+
+  const timeoutMs = timeoutMinutes > 0 ? timeoutMinutes * 60_000 : 0;
+  const startedAt = Date.now();
+  let tick = 0;
+
+  for (;;) {
+    if (controller?.cancelled) {
+      await killAndCleanup();
+      throw makeCancelledError();
+    }
+
+    const exitText = await readTextFile(`${runDir}/exit`, { on }).catch(() => null);
+    if (exitText !== null && exitText.trim() !== "") {
+      const exitCode = Number.parseInt(exitText.trim(), 10);
+      cleanedUp = true;
+      const outRes = await exec("/bin/sh", ["-c", DETACHED_READ_AND_CLEANUP_SCRIPT, "_", runDir], {
+        on,
+        timeout: 15_000,
+      }).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+      return {
+        code: Number.isFinite(exitCode) ? exitCode : 1,
+        stdout: outRes?.stdout || "",
+        stderr: outRes?.stderr || "",
+      };
+    }
+
+    if (timeoutMs > 0 && Date.now() - startedAt >= timeoutMs) {
+      await killAndCleanup();
+      throw new Error(
+        `agy review timed out after ${timeoutMinutes}m. Increase Timeout in agy Review settings (or set No limit) if needed.`
+      );
+    }
+
+    if (tick > 0 && tick % DETACHED_LIVENESS_EVERY_TICKS === 0) {
+      const liveRes = await exec("/bin/sh", ["-c", DETACHED_LIVENESS_SCRIPT, "_", runDir, wrapperPid], {
+        on,
+        timeout: 10_000,
+      }).catch(() => null);
+      const state = (liveRes?.stdout || "").trim();
+      if (state === "dead") {
+        cleanedUp = true;
+        const outRes = await exec("/bin/sh", ["-c", DETACHED_READ_AND_CLEANUP_SCRIPT, "_", runDir], {
+          on,
+          timeout: 10_000,
+        }).catch(() => null);
+        const stderr = (outRes?.stderr || "").trim();
+        throw new Error(
+          stderr
+            ? `agy review stopped unexpectedly: ${stderr.split("\n").slice(-2).join(" · ").slice(0, 220)}`
+            : "agy review process exited unexpectedly before producing output."
+        );
+      }
+      if (state === "done") continue;
+    }
+
+    tick++;
+    await sleep(DETACHED_POLL_INTERVAL_MS);
+  }
+}
 
 export const FALLBACK_AGY_MODELS = [
   { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
@@ -623,20 +828,29 @@ export async function runAgyReview({
   repoInstruction,
   models,
   on,
+  sleep,
+  controller,
 }) {
   if (!repo?.root) throw new Error("No git repository loaded.");
   if (!targetFiles?.length) throw new Error("No files to review.");
+  if (controller?.cancelled) throw makeCancelledError();
 
   const resolved = resolveAgySelection(config?.model || "", config?.effort || "high", models);
   const effort = resolved.effortArg;
   const model = resolved.modelArg || "";
+  const timeoutMinutes = sanitizeAiTimeoutMinutes(
+    config?.timeoutMinutes,
+    DEFAULT_AI_TIMEOUT_MINUTES
+  );
 
   const effectiveRepoInstruction =
     repoInstruction !== undefined
       ? repoInstruction
       : await loadRepoReviewInstruction(repo.root, on);
+  if (controller?.cancelled) throw makeCancelledError();
 
   const { diffText, truncated, lineLookup } = await collectDiffContext(repo, targetFiles, on);
+  if (controller?.cancelled) throw makeCancelledError();
 
   const prompt = buildAgyReviewPrompt({
     repo,
@@ -664,7 +878,29 @@ export async function runAgyReview({
     args.push("--model", model);
   }
 
-  const res = await exec("agy", args, { cwd: repo.root, on });
+  const isWindows = herdrWindow()?.platform === "windows";
+  let res;
+  if (!isWindows && typeof sleep === "function") {
+    res = await runAgyDetachedUnix({
+      args,
+      cwd: repo.root,
+      on,
+      timeoutMinutes,
+      sleep,
+      controller,
+    });
+  } else {
+    const fallbackTimeoutMs =
+      timeoutMinutes > 0
+        ? Math.min(timeoutMinutes * 60_000, HERDR_EXEC_MAX_TIMEOUT_MS)
+        : HERDR_EXEC_MAX_TIMEOUT_MS;
+    res = await exec("agy", args, {
+      cwd: repo.root,
+      on,
+      timeout: fallbackTimeoutMs,
+    });
+  }
+  if (controller?.cancelled) throw makeCancelledError();
   if (res.code !== 0) {
     const detail = (res.stderr || res.stdout || `agy exited with code ${res.code}`).trim();
     throw new Error(detail.split("\n").slice(-3).join(" · ").slice(0, 260));
@@ -676,6 +912,7 @@ export async function runAgyReview({
     effort,
     model: model || null,
     modelLabel: resolved.shortLabel,
+    timeoutMinutes,
     usedRepoInstruction: Boolean(effectiveRepoInstruction),
     fileCount: targetFiles.length,
   };

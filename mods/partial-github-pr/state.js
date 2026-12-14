@@ -7,6 +7,9 @@ const HIDE_IGNORED_KEY = "partial-github-pr.hide-ignored.v1";
 const MD_VIEW_KEY = "partial-github-pr.md-view.v1";
 const MAX_AI_INSTRUCTION_CHARS = 12000;
 const MAX_AI_MODEL_CHARS = 120;
+export const DEFAULT_AI_TIMEOUT_MINUTES = 30;
+export const MAX_AI_TIMEOUT_MINUTES = 240;
+export const AI_TIMEOUT_PRESETS = [5, 15, 30, 60, 0];
 
 export function loadHideIgnored() {
   try {
@@ -54,6 +57,24 @@ export function sanitizeAiInstruction(raw, fallback = DEFAULT_AI_INSTRUCTION) {
   return raw.slice(0, MAX_AI_INSTRUCTION_CHARS);
 }
 
+export function sanitizeAiTimeoutMinutes(raw, fallback = DEFAULT_AI_TIMEOUT_MINUTES) {
+  if (raw === null || raw === undefined) return fallback;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return fallback;
+    raw = trimmed;
+  }
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < 0) return fallback;
+  if (num === 0) return 0;
+  return Math.min(MAX_AI_TIMEOUT_MINUTES, Math.max(1, Math.round(num)));
+}
+
+export function formatAiTimeout(minutes) {
+  const clean = sanitizeAiTimeoutMinutes(minutes, DEFAULT_AI_TIMEOUT_MINUTES);
+  return clean === 0 ? "No limit" : `${clean}m`;
+}
+
 function normalizeCachedModels(list) {
   if (!Array.isArray(list)) return null;
   const cleaned = [];
@@ -95,6 +116,7 @@ export function defaultAiConfig() {
     effort: "high", // "high" | "xhigh"
     model: "",
     instruction: DEFAULT_AI_INSTRUCTION,
+    timeoutMinutes: DEFAULT_AI_TIMEOUT_MINUTES, // 0 = no limit, 1..240 minutes
   };
 }
 
@@ -108,7 +130,8 @@ export function loadAiConfig() {
     const effort = parsed.effort === "xhigh" ? "xhigh" : "high";
     const model = sanitizeAiModel(parsed.model);
     const instruction = sanitizeAiInstruction(parsed.instruction, defaults.instruction);
-    return { effort, model, instruction };
+    const timeoutMinutes = sanitizeAiTimeoutMinutes(parsed.timeoutMinutes, defaults.timeoutMinutes);
+    return { effort, model, instruction, timeoutMinutes };
   } catch {
     return defaults;
   }
@@ -121,6 +144,7 @@ export function saveAiConfig(config) {
       effort: config.effort === "xhigh" ? "xhigh" : "high",
       model: sanitizeAiModel(config.model),
       instruction: sanitizeAiInstruction(config.instruction, DEFAULT_AI_INSTRUCTION),
+      timeoutMinutes: sanitizeAiTimeoutMinutes(config.timeoutMinutes, DEFAULT_AI_TIMEOUT_MINUTES),
     };
     localStorage.setItem(AI_CONFIG_KEY, JSON.stringify(clean));
   } catch {}

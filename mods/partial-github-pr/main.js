@@ -26,6 +26,10 @@ import {
   syncBadge,
   formatTimeAgo,
   DEFAULT_AI_INSTRUCTION,
+  DEFAULT_AI_TIMEOUT_MINUTES,
+  AI_TIMEOUT_PRESETS,
+  sanitizeAiTimeoutMinutes,
+  formatAiTimeout,
   loadAiConfig,
   saveAiConfig,
   loadCachedAgyModels,
@@ -42,6 +46,7 @@ import {
   resolveAgySelection,
   fetchAgyModels,
   loadRepoReviewInstruction,
+  createAiReviewController,
   runAgyReview,
 } from "./ai-review.js";
 
@@ -137,6 +142,15 @@ function filterFiles(files, extFilter, query) {
   });
 }
 
+function formatElapsed(startedAt) {
+  if (!startedAt) return "";
+  const totalSecs = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+  if (totalSecs < 60) return `${totalSecs}s`;
+  const mins = Math.floor(totalSecs / 60);
+  const secs = totalSecs % 60;
+  return `${mins}m ${String(secs).padStart(2, "0")}s`;
+}
+
 function langLabel(lang) {
   switch (lang) {
     case "csharp": return "C#";
@@ -172,12 +186,13 @@ export default class PartialGithubPR extends View {
     this.aiModels = loadCachedAgyModels() || FALLBACK_AGY_MODELS;
     this.aiModelsLoading = false;
     this.aiModelsFetched = false;
-    this.aiReviewing = false;
-    this.aiRunId = 0;
+    this.aiRuns = new Map();
+    this.aiRunSeq = 0;
     this.repoReviewInstruction = null;
     this.repoReviewInstructionRoot = null;
     this.aiInstructionTyping = false;
     this.aiModelTyping = false;
+    this.aiTimeoutTyping = false;
     this.selectedFile = null;
     this.diffRows = [];
     this.diffLimit = INITIAL_DIFF_LIMIT;
@@ -303,6 +318,39 @@ export default class PartialGithubPR extends View {
       cx.notify();
     });
 
+    this.aiTimeoutInput = InputState.new({
+      placeholder: "min",
+    });
+    this.aiTimeoutInput.set_value(
+      this.aiConfig.timeoutMinutes > 0 ? String(this.aiConfig.timeoutMinutes) : ""
+    );
+    this.aiTimeoutInput.on("change", (_e, cx) => {
+      const raw = this.aiTimeoutInput.value().trim();
+      if (raw !== "" && /^\d+$/.test(raw)) {
+        const next = sanitizeAiTimeoutMinutes(raw, this.aiConfig.timeoutMinutes);
+        this.aiConfig = { ...this.aiConfig, timeoutMinutes: next };
+        saveAiConfig(this.aiConfig);
+      }
+      cx.notify();
+    });
+    this.aiTimeoutInput.on("focus", (_e, cx) => {
+      this.aiTimeoutTyping = true;
+      cx.notify();
+    });
+    this.aiTimeoutInput.on("blur", (_e, cx) => {
+      this.aiTimeoutTyping = false;
+      const raw = this.aiTimeoutInput.value().trim();
+      if (/^\d+$/.test(raw)) {
+        const next = sanitizeAiTimeoutMinutes(raw, this.aiConfig.timeoutMinutes);
+        this.aiConfig = { ...this.aiConfig, timeoutMinutes: next };
+        saveAiConfig(this.aiConfig);
+      }
+      this.aiTimeoutInput.set_value(
+        this.aiConfig.timeoutMinutes > 0 ? String(this.aiConfig.timeoutMinutes) : ""
+      );
+      cx.notify();
+    });
+
     if (checking()) return;
 
     // Keyboard focus command when navigated via pane.go
@@ -324,9 +372,18 @@ export default class PartialGithubPR extends View {
     this.refresh(cx, true);
   }
 
+  activeAiRun() {
+    return this.repoKey ? this.aiRuns.get(this.repoKey) ?? null : null;
+  }
+
   async close() {
     this.context?.watch?.pending?.cancel?.();
     this.pollTask?.cancel?.();
+    const pending = Array.from(this.aiRuns.values());
+    this.aiRuns.clear();
+    if (pending.length > 0) {
+      await Promise.allSettled(pending.map((r) => r.controller?.cancel?.()));
+    }
   }
 
   startTimer(cx) {
@@ -339,6 +396,7 @@ export default class PartialGithubPR extends View {
       }
       this.tickAgentReaction(cx);
       this.refreshIfDue(cx);
+      if (this.activeAiRun()) cx.notify();
     });
   }
 
@@ -413,8 +471,6 @@ export default class PartialGithubPR extends View {
       this.basePickerOpen = false;
       this.targetPickerOpen = false;
       this.aiPopoverOpen = false;
-      this.aiRunId++;
-      this.aiReviewing = false;
       this.repoReviewInstruction = null;
       this.repoReviewInstructionRoot = null;
       this.notice = null;
@@ -817,6 +873,14 @@ export default class PartialGithubPR extends View {
     cx.notify();
   }
 
+  setAiTimeout(minutes, cx) {
+    const next = sanitizeAiTimeoutMinutes(minutes, DEFAULT_AI_TIMEOUT_MINUTES);
+    this.aiConfig = { ...this.aiConfig, timeoutMinutes: next };
+    this.aiTimeoutInput.set_value(next > 0 ? String(next) : "");
+    saveAiConfig(this.aiConfig);
+    cx.notify();
+  }
+
   refreshAiModels(cx, force = false) {
     if (checking() || this.aiModelsLoading || (this.aiModelsFetched && !force)) return;
     this.aiModelsLoading = true;
@@ -847,16 +911,21 @@ export default class PartialGithubPR extends View {
   }
 
   cancelAiReview(cx) {
-    if (!this.aiReviewing) return;
-    this.aiRunId++;
-    this.aiReviewing = false;
+    const active = this.activeAiRun();
+    if (!active) return;
+    this.aiRuns.delete(this.repoKey);
     this.notice = "AI review cancelled.";
     this.noticeLevel = "info";
     cx.notify();
+    if (active.controller) {
+      cx.spawn(async () => {
+        await active.controller.cancel();
+      });
+    }
   }
 
   runAiReview(cx) {
-    if (this.aiReviewing || checking()) return;
+    if (this.activeAiRun() || checking()) return;
     if (!this.repo || this.repo.error) {
       this.notice = this.repo?.error || "Open a git repository before running AI review.";
       this.noticeLevel = "warning";
@@ -882,23 +951,38 @@ export default class PartialGithubPR extends View {
 
     const context = this.context;
     const repoSnapshot = this.repo;
-    const repoKeySnapshot = this.repoKey;
+    const repoKeySnapshot = this.repoKey || reviewKey(repoSnapshot.root, repoSnapshot.branch);
+    const typedTimeout = (this.aiTimeoutInput.value() || "").trim();
+    const timeoutMinutes = /^\d+$/.test(typedTimeout)
+      ? sanitizeAiTimeoutMinutes(typedTimeout, this.aiConfig.timeoutMinutes)
+      : sanitizeAiTimeoutMinutes(this.aiConfig.timeoutMinutes, DEFAULT_AI_TIMEOUT_MINUTES);
+    if (timeoutMinutes !== this.aiConfig.timeoutMinutes) {
+      this.aiConfig = { ...this.aiConfig, timeoutMinutes };
+      saveAiConfig(this.aiConfig);
+    }
     const configSnapshot = {
       effort: this.aiConfig.effort === "xhigh" ? "xhigh" : "high",
       model: (this.aiModelInput.value() || "").trim(),
       instruction: this.aiInstructionInput.value(),
+      timeoutMinutes,
     };
     const resolved = resolveAgySelection(configSnapshot.model, configSnapshot.effort, this.aiModels);
-    const runId = ++this.aiRunId;
+    const runId = ++this.aiRunSeq;
+    const controller = createAiReviewController();
 
-    this.aiReviewing = true;
+    this.aiRuns.set(repoKeySnapshot, {
+      runId,
+      controller,
+      startedAt: Date.now(),
+    });
     this.aiPopoverOpen = false;
     this.basePickerOpen = false;
     this.targetPickerOpen = false;
     const runTargetLabel = resolved.modelArg
       ? `${resolved.shortLabel} · ${resolved.effortArg}`
       : resolved.effortArg;
-    this.notice = `Running agy review (${runTargetLabel}) on ${targetFiles.length} file${
+    const timeoutHint = timeoutMinutes > 0 ? `${timeoutMinutes}m timeout` : "no timeout";
+    this.notice = `Running agy review (${runTargetLabel} · ${timeoutHint}) on ${targetFiles.length} file${
       targetFiles.length === 1 ? "" : "s"
     }${isFiltered ? " (filtered)" : ""}…`;
     this.noticeLevel = "info";
@@ -915,16 +999,19 @@ export default class PartialGithubPR extends View {
           repoInstruction,
           models: this.aiModels,
           on: context?.on,
+          sleep: (ms) => cx.sleep(ms),
+          controller,
         });
 
-        if (this.aiRunId !== runId || !this.isCurrent(context) || this.repoKey !== repoKeySnapshot) {
+        if (this.aiRuns.get(repoKeySnapshot)?.runId !== runId) {
           return;
         }
 
-        this.repoReviewInstruction = repoInstruction;
+        const isViewingSameRepo = this.repoKey === repoKeySnapshot && this.isCurrent(context);
+        const baseReview = isViewingSameRepo ? this.review : loadReview(repoKeySnapshot);
 
         // Replace previous pending AI comments while keeping human comments and sent/resolved history
-        const keptComments = this.review.comments.filter(
+        const keptComments = baseReview.comments.filter(
           (c) => !(c.source === "ai" && c.status === "pending")
         );
         const nextComments = [...keptComments, ...result.comments];
@@ -943,18 +1030,11 @@ export default class PartialGithubPR extends View {
           createdAt: Date.now(),
         };
 
-        this.review = {
-          ...this.review,
+        const nextReview = {
+          ...baseReview,
           comments: nextComments,
-          reviews: [aiReviewEntry, ...this.review.reviews],
+          reviews: [aiReviewEntry, ...baseReview.reviews],
         };
-
-        if (!this.reviewInput.value().trim() && result.summary) {
-          this.reviewInput.set_value(result.summary);
-          this.reviewText = result.summary;
-        }
-
-        this.persistReview();
 
         const countText =
           result.comments.length > 0
@@ -964,26 +1044,46 @@ export default class PartialGithubPR extends View {
         const body = `agy (${modelInfo}${result.effort}${
           result.usedRepoInstruction ? " + REVIEW.md" : ""
         }): ${countText}.`;
-        this.notice = `AI Review complete · ${body}`;
-        this.noticeLevel = "success";
+
+        if (isViewingSameRepo) {
+          this.repoReviewInstruction = repoInstruction;
+          this.review = nextReview;
+          if (!this.reviewInput.value().trim() && result.summary) {
+            this.reviewInput.set_value(result.summary);
+            this.reviewText = result.summary;
+          }
+          this.persistReview();
+          this.notice = `AI Review complete · ${body}`;
+          this.noticeLevel = "success";
+        } else {
+          saveReview(repoKeySnapshot, nextReview);
+        }
+
         notify({
-          title: "AI Review complete",
+          title: isViewingSameRepo
+            ? "AI Review complete"
+            : `AI Review complete (${repoSnapshot.repoName || "PR"})`,
           body,
           level: "success",
         });
       } catch (err) {
-        if (this.aiRunId !== runId || !this.isCurrent(context)) return;
+        if (err?.cancelled || this.aiRuns.get(repoKeySnapshot)?.runId !== runId) return;
         const msg = err instanceof Error ? err.message : String(err);
-        this.notice = `AI review failed: ${msg}`;
-        this.noticeLevel = "error";
+        const isViewingSameRepo = this.repoKey === repoKeySnapshot && this.isCurrent(context);
+        if (isViewingSameRepo) {
+          this.notice = `AI review failed: ${msg}`;
+          this.noticeLevel = "error";
+        }
         notify({
-          title: "AI Review failed",
+          title: isViewingSameRepo
+            ? "AI Review failed"
+            : `AI Review failed (${repoSnapshot.repoName || "PR"})`,
           body: msg,
           level: "error",
         });
       } finally {
-        if (this.aiRunId === runId) {
-          this.aiReviewing = false;
+        if (this.aiRuns.get(repoKeySnapshot)?.runId === runId) {
+          this.aiRuns.delete(repoKeySnapshot);
         }
         cx.notify();
       }
@@ -1159,6 +1259,14 @@ export default class PartialGithubPR extends View {
     const effort = resolvedAi.effortArg;
     const effortLabel = effort === "xhigh" ? "XHigh" : "High";
     const instructionChanged = (this.aiConfig.instruction || "") !== DEFAULT_AI_INSTRUCTION;
+    const timeoutMinutes = sanitizeAiTimeoutMinutes(
+      this.aiConfig.timeoutMinutes,
+      DEFAULT_AI_TIMEOUT_MINUTES
+    );
+    const timeoutLabel = formatAiTimeout(timeoutMinutes);
+    const activeRun = this.activeAiRun();
+    const aiReviewing = Boolean(activeRun);
+    const elapsedText = activeRun ? formatElapsed(activeRun.startedAt) : "";
     const runTooltipModel = resolvedAi.modelArg ? `--model ${resolvedAi.modelArg} ` : "";
 
     return v_flex()
@@ -1198,24 +1306,24 @@ export default class PartialGithubPR extends View {
                   .items_center()
                   .rounded_l(5)
                   .border_1()
-                  .border_color(alpha(t.accent, this.aiReviewing ? "77" : "55"))
-                  .bg(alpha(t.accent, this.aiReviewing ? "2a" : "1c"))
+                  .border_color(alpha(t.accent, aiReviewing ? "77" : "55"))
+                  .bg(alpha(t.accent, aiReviewing ? "2a" : "1c"))
                   .text_size(11)
                   .font_semibold()
                   .text_color(t.accent)
-                  .when(!this.aiReviewing, (btn) =>
+                  .when(!aiReviewing, (btn) =>
                     btn.hover((s) => s.bg(alpha(t.accent, "2e"))).cursor_pointer()
                   )
                   .tooltip(
-                    this.aiReviewing
-                      ? `agy review (${resolvedAi.buttonLabel}) in progress…`
-                      : `Run agy review (${runTooltipModel}--effort ${effort}) on ${
+                    aiReviewing
+                      ? `agy review (${resolvedAi.buttonLabel} · timeout ${timeoutLabel}) in progress — click to view or cancel`
+                      : `Run agy review (${runTooltipModel}--effort ${effort} · timeout ${timeoutLabel}) on ${
                           isFiltered ? `${filteredFiles.length} filtered` : `${files.length}`
                         } file${(isFiltered ? filteredFiles.length : files.length) === 1 ? "" : "s"}`
                   )
                   .on_mouse_down("left", stop)
                   .on_click((_e, cx) => {
-                    if (this.aiReviewing) {
+                    if (aiReviewing) {
                       this.aiPopoverOpen = !this.aiPopoverOpen;
                       cx.notify();
                     } else {
@@ -1223,11 +1331,17 @@ export default class PartialGithubPR extends View {
                     }
                   })
                   .child(
-                    this.aiReviewing
+                    aiReviewing
                       ? svg("mods/workspace-chrome/spinner.svg").size(11).text_color(t.accent).spin(900)
                       : svg("mods/partial-github-pr/sparkle.svg").size(11).text_color(t.accent)
                   )
-                  .child(this.aiReviewing ? "Reviewing…" : resolvedAi.buttonLabel)
+                  .child(
+                    aiReviewing
+                      ? elapsedText
+                        ? `Reviewing… ${elapsedText}`
+                        : "Reviewing…"
+                      : resolvedAi.buttonLabel
+                  )
               )
               .child(
                 h_flex()
@@ -1578,6 +1692,62 @@ export default class PartialGithubPR extends View {
                   )
                 )
             )
+            // Timeout selector row
+            .child(
+              h_flex()
+                .gap(5)
+                .flex_wrap()
+                .items_center()
+                .child(div().text_size(11).text_color(t.dim).child("Timeout:"))
+                .children(
+                  AI_TIMEOUT_PRESETS.map((mins) => {
+                    const active = timeoutMinutes === mins;
+                    const label = mins === 0 ? "No limit" : `${mins}m`;
+                    return h_flex()
+                      .id(`pr-ai-timeout-${mins}`)
+                      .h(21)
+                      .px(7)
+                      .items_center()
+                      .rounded(5)
+                      .border_1()
+                      .border_color(active ? t.accent : t.border)
+                      .bg(active ? alpha(t.accent, "22") : t.raised)
+                      .text_size(10.5)
+                      .when(active, (c) => c.font_semibold().text_color(t.foreground))
+                      .when(!active, (c) =>
+                        c.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+                      )
+                      .cursor_pointer()
+                      .tooltip(
+                        mins === 0
+                          ? "Wait until agy finishes or you cancel"
+                          : `Allow agy review to run up to ${mins} minutes`
+                      )
+                      .on_click((_e, cx) => this.setAiTimeout(mins, cx))
+                      .child(label);
+                  })
+                )
+                .child(
+                  h_flex()
+                    .h(21)
+                    .px(6)
+                    .gap(3)
+                    .items_center()
+                    .rounded(5)
+                    .border_1()
+                    .border_color(this.aiTimeoutTyping ? t.accent : t.input)
+                    .bg(t.background)
+                    .tooltip("Custom timeout in minutes (1–240, or 0 for no limit)")
+                    .child(
+                      Input.new(this.aiTimeoutInput)
+                        .w(34)
+                        .h_full()
+                        .text_size(10.5)
+                        .text_color(t.foreground)
+                    )
+                    .child(div().text_size(10).text_color(t.dim).child("min"))
+                )
+            )
             // Custom instruction textarea
             .child(
               v_flex()
@@ -1631,9 +1801,9 @@ export default class PartialGithubPR extends View {
                     .truncate()
                     .text_size(10)
                     .text_color(t.dim)
-                    .child("--mode plan · read-only · queues Pending comments")
+                    .child(`--mode plan · timeout: ${timeoutLabel} · queues Pending comments`)
                 )
-                .when(this.aiReviewing, (row) =>
+                .when(aiReviewing, (row) =>
                   row.child(
                     h_flex()
                       .id("pr-ai-review-cancel")
@@ -1653,7 +1823,7 @@ export default class PartialGithubPR extends View {
                       .child("Cancel")
                   )
                 )
-                .when(!this.aiReviewing, (row) =>
+                .when(!aiReviewing, (row) =>
                   row.child(
                     h_flex()
                       .id("pr-ai-review-popover-run")
@@ -4212,6 +4382,10 @@ export default class PartialGithubPR extends View {
             cx.stop_propagation();
           } else if (this.aiModelTyping) {
             this.aiModelInput.blur();
+            this.handle.focus();
+            cx.stop_propagation();
+          } else if (this.aiTimeoutTyping) {
+            this.aiTimeoutInput.blur();
             this.handle.focus();
             cx.stop_propagation();
           } else if (this.reviewTyping) {
