@@ -199,7 +199,11 @@ export default class PartialGithubPR extends View {
     this.aiModelsLoading = false;
     this.aiModelsFetched = false;
     this.aiRuns = new Map();
+    this.aiErrors = new Map();
     this.aiRunSeq = 0;
+    this.aiBannerExpanded = true;
+    this.aiBannerCopiedId = null;
+    this.reviewDrafts = new Map();
     this.repoReviewInstruction = null;
     this.repoReviewInstructionRoot = null;
     this.aiInstructionTyping = false;
@@ -215,6 +219,7 @@ export default class PartialGithubPR extends View {
     this.copiedBlockId = null;
     this.loading = false;
     this.sending = false;
+    this.sendingAction = null;
     this.updatingBranch = false;
     this.fetchingBase = false;
     this.abortingMerge = false;
@@ -227,6 +232,7 @@ export default class PartialGithubPR extends View {
     this.filterTyping = false;
     this.filterQuery = "";
     this.extFilter = null;
+    this.commentedOnly = false;
     this.hideIgnored = loadHideIgnored();
     this.lastTargetAddress = null;
     this.lastTargetStatus = null;
@@ -256,6 +262,10 @@ export default class PartialGithubPR extends View {
     this.reviewInput.set_auto_grow(2, 5);
     this.reviewInput.on("change", (_e, cx) => {
       this.reviewText = this.reviewInput.value();
+      if (this.repoKey) {
+        if (this.reviewText) this.reviewDrafts.set(this.repoKey, this.reviewText);
+        else this.reviewDrafts.delete(this.repoKey);
+      }
       cx.notify();
     });
     this.reviewInput.on("focus", (_e, cx) => {
@@ -392,6 +402,61 @@ export default class PartialGithubPR extends View {
     return this.repoKey ? this.aiRuns.get(this.repoKey) ?? null : null;
   }
 
+  activeAiError() {
+    return this.repoKey ? this.aiErrors.get(this.repoKey) ?? null : null;
+  }
+
+  latestAiReview() {
+    const reviews = this.review?.reviews;
+    if (!Array.isArray(reviews) || !reviews.length) return null;
+    return reviews.find((r) => r?.verdict === "ai_review") ?? null;
+  }
+
+  hasUnseenAiReview() {
+    const latest = this.latestAiReview();
+    return Boolean(latest && this.review?.dismissedAiReviewId !== latest.id);
+  }
+
+  syncCurrentBadge(fileCount = this.visibleBaseFiles().length) {
+    syncBadge(this.review, fileCount, {
+      aiReviewing: Boolean(this.activeAiRun()),
+      aiDone: this.hasUnseenAiReview(),
+    });
+  }
+
+  commentsForAiReview(rev, { preferPending = true } = {}) {
+    if (!rev) return [];
+    const all = this.review?.comments ?? [];
+    let matched = all.filter((c) => c.aiReviewId === rev.id);
+    if (!matched.length) {
+      const latest = this.latestAiReview();
+      const aiComments = all.filter((c) => c.source === "ai");
+      const nearTs = rev.createdAt
+        ? aiComments.filter((c) => Math.abs((c.createdAt || 0) - rev.createdAt) <= 60_000)
+        : [];
+      if (nearTs.length) matched = nearTs;
+      else if (latest && latest.id === rev.id) matched = aiComments;
+    }
+    const unresolved = matched.filter((c) => c.status !== "resolved");
+    if (preferPending) {
+      const pending = unresolved.filter((c) => c.status === "pending");
+      if (pending.length) return pending;
+    }
+    return unresolved;
+  }
+
+  dismissAiReviewBanner(cx) {
+    if (this.repoKey) this.aiErrors.delete(this.repoKey);
+    const latest = this.latestAiReview();
+    if (latest && this.review.dismissedAiReviewId !== latest.id) {
+      this.review = { ...this.review, dismissedAiReviewId: latest.id };
+      this.persistReview();
+    } else {
+      this.syncCurrentBadge();
+    }
+    cx.notify();
+  }
+
   cancelWatches(context) {
     if (!context) return;
     if (Array.isArray(context.watches)) {
@@ -499,6 +564,11 @@ export default class PartialGithubPR extends View {
     const nextKey = locationKey();
     const visiting = nextKey !== this.context?.key;
     if (visiting) {
+      if (this.repoKey) {
+        const draft = this.reviewInput.value();
+        if (draft) this.reviewDrafts.set(this.repoKey, draft);
+        else this.reviewDrafts.delete(this.repoKey);
+      }
       this.cancelWatches(this.context);
       this.context = { key: nextKey, on: loc.on, dirtyAt: 0, pollAt: 0, seq: 0 };
       this.repo = null;
@@ -511,6 +581,7 @@ export default class PartialGithubPR extends View {
       this.basePickerOpen = false;
       this.targetPickerOpen = false;
       this.aiPopoverOpen = false;
+      this.commentedOnly = false;
       this.repoReviewInstruction = null;
       this.repoReviewInstructionRoot = null;
       this.notice = null;
@@ -553,9 +624,16 @@ export default class PartialGithubPR extends View {
         }
 
         const nextRepoKey = reviewKey(result.root, result.branch, result.isDetached);
-        if (nextRepoKey !== this.repoKey) {
+        const switchedRepo = nextRepoKey !== this.repoKey;
+        if (switchedRepo || visiting) {
           this.repoKey = nextRepoKey;
           this.review = loadReview(nextRepoKey);
+          if (switchedRepo) {
+            const savedDraft = this.reviewDrafts.get(nextRepoKey) || "";
+            this.reviewInput.set_value(savedDraft);
+            this.reviewText = savedDraft;
+            this.aiBannerExpanded = true;
+          }
           // Re-run once if stored base/mode override differs from what we just loaded
           if (
             this.review.baseOverride !== overrides.baseOverride ||
@@ -582,12 +660,16 @@ export default class PartialGithubPR extends View {
           this.repoReviewInstruction = repoInstr;
         }
         const files = this.visibleBaseFiles();
-        syncBadge(this.review, files.length);
+        this.syncCurrentBadge(files.length);
 
         if (this.extFilter && !files.some((f) => fileExt(f.path) === this.extFilter)) {
           this.extFilter = null;
         }
-        const visibleFiles = filterFiles(files, this.extFilter, this.filterQuery);
+        const commentedPaths = new Set((this.review?.comments ?? []).map((c) => c.file));
+        if (this.commentedOnly && !files.some((f) => commentedPaths.has(f.path))) {
+          this.commentedOnly = false;
+        }
+        const visibleFiles = this.filteredFilesForView(files);
         if (this.selectedFile && !visibleFiles.some((f) => f.path === this.selectedFile)) {
           this.selectedFile = null;
           this.diffRows = [];
@@ -705,12 +787,36 @@ export default class PartialGithubPR extends View {
     return this.hideIgnored ? raw.filter((f) => !f.ignored) : raw;
   }
 
+  filteredFilesForView(baseFiles = this.visibleBaseFiles()) {
+    let list = filterFiles(baseFiles, this.extFilter, this.filterQuery);
+    if (this.commentedOnly) {
+      const commentedPaths = new Set((this.review?.comments ?? []).map((c) => c.file));
+      list = list.filter((f) => commentedPaths.has(f.path));
+    }
+    return list;
+  }
+
   selectFile(filePath, cx) {
     const target = this.repo?.files?.find((f) => f.path === filePath);
     if (target?.ignored && this.hideIgnored) {
       this.hideIgnored = false;
       saveHideIgnored(false);
-      syncBadge(this.review, this.visibleBaseFiles().length);
+      this.syncCurrentBadge(this.visibleBaseFiles().length);
+    }
+    if (target) {
+      if (this.extFilter && fileExt(target.path) !== this.extFilter) {
+        this.extFilter = null;
+      }
+      if (this.filterQuery.trim() && !filterFiles([target], null, this.filterQuery).length) {
+        this.filterQuery = "";
+        this.filterInput.set_value("");
+      }
+      if (
+        this.commentedOnly &&
+        !(this.review?.comments ?? []).some((c) => c.file === target.path)
+      ) {
+        this.commentedOnly = false;
+      }
     }
     if (this.selectedFile === filePath && this.tab === "files") return;
     this.selectedFile = filePath;
@@ -733,7 +839,7 @@ export default class PartialGithubPR extends View {
 
   ensureSelectedInFiltered(cx) {
     const files = this.visibleBaseFiles();
-    const filtered = filterFiles(files, this.extFilter, this.filterQuery);
+    const filtered = this.filteredFilesForView(files);
     if (!filtered.length) {
       this.selectedFile = null;
       this.diffRows = [];
@@ -765,8 +871,15 @@ export default class PartialGithubPR extends View {
     cx.notify();
   }
 
+  toggleCommentedOnly(cx) {
+    this.commentedOnly = !this.commentedOnly;
+    this.ensureSelectedInFiltered(cx);
+    cx.notify();
+  }
+
   clearFileFilters(cx) {
     this.extFilter = null;
+    this.commentedOnly = false;
     this.filterQuery = "";
     this.filterInput.set_value("");
     this.ensureSelectedInFiltered(cx);
@@ -780,7 +893,7 @@ export default class PartialGithubPR extends View {
     if (this.extFilter && !baseFiles.some((f) => fileExt(f.path) === this.extFilter)) {
       this.extFilter = null;
     }
-    syncBadge(this.review, baseFiles.length);
+    this.syncCurrentBadge(baseFiles.length);
     this.ensureSelectedInFiltered(cx);
     cx.notify();
   }
@@ -788,7 +901,7 @@ export default class PartialGithubPR extends View {
   persistReview() {
     if (!this.repoKey) return;
     saveReview(this.repoKey, this.review);
-    syncBadge(this.review, this.visibleBaseFiles().length);
+    this.syncCurrentBadge(this.visibleBaseFiles().length);
   }
 
   toggleViewed(filePath, cx) {
@@ -926,7 +1039,9 @@ export default class PartialGithubPR extends View {
     }
 
     this.sending = true;
-    this.notice = null;
+    this.sendingAction = "conflicts";
+    this.notice = `Sending conflict resolution request to ${target.name} (${target.address})…`;
+    this.noticeLevel = "info";
     cx.notify();
 
     cx.spawn(async (cx) => {
@@ -945,6 +1060,7 @@ export default class PartialGithubPR extends View {
         this.noticeLevel = "error";
       } finally {
         this.sending = false;
+        this.sendingAction = null;
         cx.notify();
       }
     });
@@ -1064,6 +1180,11 @@ export default class PartialGithubPR extends View {
       baseOverride: this.review.baseOverride,
       modeOverride: this.review.modeOverride,
     };
+    if (this.repoKey) {
+      this.aiErrors.delete(this.repoKey);
+      this.reviewDrafts.delete(this.repoKey);
+    }
+    this.commentedOnly = false;
     this.reviewText = "";
     this.reviewInput.set_value("");
     this.draftLine = null;
@@ -1130,6 +1251,7 @@ export default class PartialGithubPR extends View {
     const active = this.activeAiRun();
     if (!active) return;
     this.aiRuns.delete(this.repoKey);
+    this.syncCurrentBadge();
     this.notice = "AI review cancelled.";
     this.noticeLevel = "info";
     cx.notify();
@@ -1151,8 +1273,8 @@ export default class PartialGithubPR extends View {
 
     const rawFiles = this.repo.files ?? [];
     const allFiles = this.visibleBaseFiles();
-    const targetFiles = filterFiles(allFiles, this.extFilter, this.filterQuery);
-    const isFiltered = Boolean(this.extFilter || this.filterQuery.trim());
+    const targetFiles = this.filteredFilesForView(allFiles);
+    const isFiltered = Boolean(this.extFilter || this.filterQuery.trim() || this.commentedOnly);
 
     if (!targetFiles.length) {
       this.notice = isFiltered
@@ -1186,23 +1308,28 @@ export default class PartialGithubPR extends View {
     const resolved = resolveAgySelection(configSnapshot.model, configSnapshot.effort, this.aiModels);
     const runId = ++this.aiRunSeq;
     const controller = createAiReviewController();
+    const runTargetLabel = resolved.modelArg
+      ? `${resolved.shortLabel} · ${resolved.effortArg}`
+      : resolved.effortArg;
 
+    this.aiErrors.delete(repoKeySnapshot);
     this.aiRuns.set(repoKeySnapshot, {
       runId,
       controller,
       startedAt: Date.now(),
+      targetLabel: runTargetLabel,
+      fileCount: targetFiles.length,
+      isFiltered,
     });
     this.aiPopoverOpen = false;
     this.basePickerOpen = false;
     this.targetPickerOpen = false;
-    const runTargetLabel = resolved.modelArg
-      ? `${resolved.shortLabel} · ${resolved.effortArg}`
-      : resolved.effortArg;
     const timeoutHint = timeoutMinutes > 0 ? `${timeoutMinutes}m timeout` : "no timeout";
     this.notice = `Running agy review (${runTargetLabel} · ${timeoutHint}) on ${targetFiles.length} file${
       targetFiles.length === 1 ? "" : "s"
     }${isFiltered ? " (filtered)" : ""}…`;
     this.noticeLevel = "info";
+    this.syncCurrentBadge();
     cx.notify();
 
     cx.spawn(async (cx) => {
@@ -1224,22 +1351,27 @@ export default class PartialGithubPR extends View {
           return;
         }
 
-        const isViewingSameRepo = this.repoKey === repoKeySnapshot && this.isCurrent(context);
+        const isViewingSameRepo =
+          this.repoKey === repoKeySnapshot && Boolean(this.repo && !this.repo.error);
         const baseReview = isViewingSameRepo ? this.review : loadReview(repoKeySnapshot);
+
+        const aiReviewId = `ai-rev-${Date.now()}`;
+        const taggedComments = result.comments.map((c) => ({ ...c, aiReviewId }));
 
         // Replace previous pending AI comments while keeping human comments and sent/resolved history
         const keptComments = baseReview.comments.filter(
           (c) => !(c.source === "ai" && c.status === "pending")
         );
-        const nextComments = [...keptComments, ...result.comments];
+        const nextComments = [...keptComments, ...taggedComments];
 
         const aiReviewEntry = {
-          id: `ai-rev-${Date.now()}`,
+          id: aiReviewId,
           verdict: "ai_review",
           summary: result.summary,
-          commentCount: result.comments.length,
+          commentCount: taggedComments.length,
           effort: result.effort,
           model: result.model,
+          modelLabel: result.modelLabel,
           usedRepoInstruction: result.usedRepoInstruction,
           fileCount: result.fileCount,
           agentAddress: null,
@@ -1251,24 +1383,26 @@ export default class PartialGithubPR extends View {
           ...baseReview,
           comments: nextComments,
           reviews: [aiReviewEntry, ...baseReview.reviews],
+          dismissedAiReviewId: null,
         };
 
         const countText =
-          result.comments.length > 0
-            ? `${result.comments.length} inline comment${result.comments.length === 1 ? "" : "s"} queued`
+          taggedComments.length > 0
+            ? `${taggedComments.length} inline comment${taggedComments.length === 1 ? "" : "s"} queued`
             : "no inline issues found";
         const modelInfo = result.model ? `${result.modelLabel || result.model} · ` : "";
         const body = `agy (${modelInfo}${result.effort}${
           result.usedRepoInstruction ? " + REVIEW.md" : ""
         }): ${countText}.`;
 
+        if (this.aiRuns.get(repoKeySnapshot)?.runId === runId) {
+          this.aiRuns.delete(repoKeySnapshot);
+        }
+
         if (isViewingSameRepo) {
           this.repoReviewInstruction = repoInstruction;
           this.review = nextReview;
-          if (!this.reviewInput.value().trim() && result.summary) {
-            this.reviewInput.set_value(result.summary);
-            this.reviewText = result.summary;
-          }
+          this.aiBannerExpanded = true;
           this.persistReview();
           this.notice = `AI Review complete · ${body}`;
           this.noticeLevel = "success";
@@ -1286,10 +1420,19 @@ export default class PartialGithubPR extends View {
       } catch (err) {
         if (err?.cancelled || this.aiRuns.get(repoKeySnapshot)?.runId !== runId) return;
         const msg = err instanceof Error ? err.message : String(err);
-        const isViewingSameRepo = this.repoKey === repoKeySnapshot && this.isCurrent(context);
+        if (this.aiRuns.get(repoKeySnapshot)?.runId === runId) {
+          this.aiRuns.delete(repoKeySnapshot);
+        }
+        this.aiErrors.set(repoKeySnapshot, {
+          message: msg,
+          failedAt: Date.now(),
+        });
+        const isViewingSameRepo =
+          this.repoKey === repoKeySnapshot && Boolean(this.repo && !this.repo.error);
         if (isViewingSameRepo) {
           this.notice = `AI review failed: ${msg}`;
           this.noticeLevel = "error";
+          this.syncCurrentBadge();
         }
         notify({
           title: isViewingSameRepo
@@ -1302,6 +1445,131 @@ export default class PartialGithubPR extends View {
         if (this.aiRuns.get(repoKeySnapshot)?.runId === runId) {
           this.aiRuns.delete(repoKeySnapshot);
         }
+        if (this.repoKey === repoKeySnapshot) {
+          this.syncCurrentBadge();
+        }
+        cx.notify();
+      }
+    });
+  }
+
+  copyAiReview(rev, cx) {
+    if (!rev) return;
+    const comments = this.commentsForAiReview(rev, { preferPending: true });
+    const prompt = buildReviewPrompt({
+      verdict: "submit",
+      repo: this.repo,
+      summary: (rev.summary || "").trim(),
+      comments,
+    });
+    cx.write_to_clipboard(prompt);
+    this.aiBannerCopiedId = rev.id;
+    this.notice = `Copied AI review${comments.length ? ` (${comments.length} finding${comments.length === 1 ? "" : "s"})` : ""} to clipboard.`;
+    this.noticeLevel = "info";
+    cx.notify();
+    if (!checking()) {
+      cx.timer.after(1500, (cx) => {
+        if (this.aiBannerCopiedId === rev.id) {
+          this.aiBannerCopiedId = null;
+          cx.notify();
+        }
+      });
+    }
+  }
+
+  sendAiReviewToAgent(rev, cx) {
+    if (!rev || this.sending) return;
+    const comments = this.commentsForAiReview(rev, { preferPending: true });
+    const userNote = this.reviewInput.value().trim();
+    const aiSummary = (rev.summary || "").trim();
+    const summary =
+      userNote && aiSummary && userNote !== aiSummary
+        ? `${userNote}\n\nAI review summary:\n${aiSummary}`
+        : userNote || aiSummary;
+
+    if (!summary && comments.length === 0) {
+      this.notice = "This AI review has no summary or findings to send.";
+      this.noticeLevel = "warning";
+      cx.notify();
+      return;
+    }
+
+    const prompt = buildReviewPrompt({
+      verdict: "submit",
+      repo: this.repo,
+      summary,
+      comments,
+    });
+    const { target } = resolveTarget(this.selectedTarget);
+
+    if (!target) {
+      cx.write_to_clipboard(prompt);
+      this.notice = "No terminal target found — AI review copied to clipboard.";
+      this.noticeLevel = "warning";
+      cx.notify();
+      return;
+    }
+
+    this.sending = true;
+    this.sendingAction = "ai_send";
+    this.notice = `Sending AI review to ${target.name} (${target.address})…`;
+    this.noticeLevel = "info";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        await dispatchReviewToAgent(target.address, prompt);
+        const sentIds = new Set(comments.filter((c) => c.status === "pending").map((c) => c.id));
+        const updatedComments = this.review.comments.map((c) =>
+          sentIds.has(c.id) ? { ...c, status: "sent" } : c
+        );
+        const reviewEntry = {
+          id: `r-${Date.now()}`,
+          verdict: "submit",
+          summary,
+          commentCount: comments.length,
+          agentAddress: target.address,
+          agentName: target.name,
+          createdAt: Date.now(),
+        };
+        this.review = {
+          ...this.review,
+          status: "submitted",
+          comments: updatedComments,
+          reviews: [reviewEntry, ...this.review.reviews],
+          dismissedAiReviewId: rev.id,
+        };
+        if (userNote) {
+          this.reviewText = "";
+          this.reviewInput.set_value("");
+          this.reviewInput.blur();
+          if (this.repoKey) this.reviewDrafts.delete(this.repoKey);
+        }
+        this.reactionNote = null;
+        this.persistReview();
+
+        const body = `Sent AI review to ${target.name} (${target.address})${
+          comments.length ? ` with ${comments.length} finding${comments.length === 1 ? "" : "s"}` : ""
+        }.`;
+        this.notice = `AI review sent · ${body}`;
+        this.noticeLevel = "success";
+        notify({
+          title: "AI review sent",
+          body,
+          level: "success",
+        });
+      } catch (err) {
+        cx.write_to_clipboard(prompt);
+        this.notice = `Could not send to ${target.address} (${err}). AI review copied to clipboard.`;
+        this.noticeLevel = "error";
+        notify({
+          title: "AI review send failed",
+          body: `${err} — copied AI review to clipboard`,
+          level: "error",
+        });
+      } finally {
+        this.sending = false;
+        this.sendingAction = null;
         cx.notify();
       }
     });
@@ -1311,8 +1579,11 @@ export default class PartialGithubPR extends View {
     if (this.sending) return;
     const summary = this.reviewInput.value().trim();
     const pending = this.review.comments.filter((c) => c.status === "pending");
+    // Create PR should never silently append unreviewed/queued inline comments when the user
+    // expects a clean PR request; only Submit sends queued inline comments.
+    const commentsToSend = verdict === "create_pr" ? [] : pending;
 
-    if (verdict === "submit" && !summary && pending.length === 0) {
+    if (verdict === "submit" && !summary && commentsToSend.length === 0) {
       this.notice = "Add a review note or click any diff line to comment before submitting.";
       this.noticeLevel = "warning";
       cx.notify();
@@ -1324,7 +1595,7 @@ export default class PartialGithubPR extends View {
     const { target } = resolveTarget(this.selectedTarget);
 
     if (shouldSendToAgent && !target) {
-      const prompt = buildReviewPrompt({ verdict, repo: this.repo, summary, comments: pending });
+      const prompt = buildReviewPrompt({ verdict, repo: this.repo, summary, comments: commentsToSend });
       cx.write_to_clipboard(prompt);
       this.notice = "No terminal target found — review copied to clipboard.";
       this.noticeLevel = "warning";
@@ -1332,38 +1603,51 @@ export default class PartialGithubPR extends View {
       return;
     }
 
-    const prompt = buildReviewPrompt({ verdict, repo: this.repo, summary, comments: pending });
+    const prompt = buildReviewPrompt({ verdict, repo: this.repo, summary, comments: commentsToSend });
 
     const finalize = (sentTo) => {
       const nextStatus = verdict === "create_pr" ? "pr_created" : "submitted";
-      const pendingIds = new Set(pending.map((c) => c.id));
-      const updatedComments = this.review.comments.map((c) =>
-        pendingIds.has(c.id) ? { ...c, status: "sent" } : c
-      );
+      const sentIds = new Set(commentsToSend.map((c) => c.id));
+      const updatedComments = sentIds.size
+        ? this.review.comments.map((c) => (sentIds.has(c.id) ? { ...c, status: "sent" } : c))
+        : this.review.comments;
       const reviewEntry = {
         id: `r-${Date.now()}`,
         verdict,
         summary,
-        commentCount: pending.length,
+        commentCount: commentsToSend.length,
         agentAddress: sentTo?.address ?? null,
         agentName: sentTo?.name ?? null,
         createdAt: Date.now(),
       };
+      const latestAi = this.latestAiReview();
+      const dismissAi =
+        verdict === "submit" &&
+        latestAi &&
+        commentsToSend.some((c) => c.source === "ai")
+          ? latestAi.id
+          : this.review.dismissedAiReviewId;
       this.review = {
         ...this.review,
         status: nextStatus,
         comments: updatedComments,
         reviews: [reviewEntry, ...this.review.reviews],
+        dismissedAiReviewId: dismissAi,
       };
       this.reviewText = "";
       this.reviewInput.set_value("");
       this.reviewInput.blur();
+      if (this.repoKey) this.reviewDrafts.delete(this.repoKey);
       this.reactionNote = null;
       this.persistReview();
 
       const label = verdict === "create_pr" ? "Create PR requested" : "Review submitted";
       const body = sentTo
-        ? `Sent to ${sentTo.name} (${sentTo.address})${pending.length ? ` with ${pending.length} inline comment${pending.length === 1 ? "" : "s"}` : ""}.`
+        ? `Sent to ${sentTo.name} (${sentTo.address})${
+            commentsToSend.length
+              ? ` with ${commentsToSend.length} inline comment${commentsToSend.length === 1 ? "" : "s"}`
+              : ""
+          }.`
         : "Recorded locally.";
       this.notice = `${label} · ${body}`;
       this.noticeLevel = verdict === "create_pr" ? "success" : "info";
@@ -1381,7 +1665,12 @@ export default class PartialGithubPR extends View {
     }
 
     this.sending = true;
-    this.notice = null;
+    this.sendingAction = verdict === "create_pr" ? "create_pr" : "submit";
+    this.notice =
+      verdict === "create_pr"
+        ? `Sending Create PR request to ${target.name} (${target.address})…`
+        : `Sending review to ${target.name} (${target.address})…`;
+    this.noticeLevel = "info";
     cx.notify();
 
     cx.spawn(async (cx) => {
@@ -1399,6 +1688,7 @@ export default class PartialGithubPR extends View {
         });
       } finally {
         this.sending = false;
+        this.sendingAction = null;
         cx.notify();
       }
     });
@@ -1460,8 +1750,8 @@ export default class PartialGithubPR extends View {
   renderHeader(t, target, stop) {
     const repo = this.repo;
     const files = this.visibleBaseFiles();
-    const filteredFiles = filterFiles(files, this.extFilter, this.filterQuery);
-    const isFiltered = Boolean(this.extFilter || this.filterQuery.trim());
+    const filteredFiles = this.filteredFilesForView(files);
+    const isFiltered = Boolean(this.extFilter || this.filterQuery.trim() || this.commentedOnly);
     const totalAdd = files.reduce((n, f) => n + (f.add || 0), 0);
     const totalDel = files.reduce((n, f) => n + (f.del || 0), 0);
     const branchLabel = repo?.effectiveMode === "worktree"
@@ -2750,7 +3040,414 @@ export default class PartialGithubPR extends View {
       .child(div().text_size(12).text_color(t.foreground).child(c.body));
   }
 
-  renderConversationTab(t) {
+  renderAiReviewBanner(t, target, stop) {
+    if (!this.repo || this.repo.error) return null;
+    const activeRun = this.activeAiRun();
+    if (activeRun) {
+      const elapsed = formatElapsed(activeRun.startedAt);
+      const scopeText = `${activeRun.fileCount || 0} file${activeRun.fileCount === 1 ? "" : "s"}${
+        activeRun.isFiltered ? " (filtered)" : ""
+      }`;
+      return h_flex()
+        .flex_none()
+        .px(12)
+        .py(7)
+        .gap(7)
+        .items_center()
+        .bg(alpha(t.accent, "16"))
+        .border_b(1)
+        .border_color(alpha(t.accent, "44"))
+        .on_mouse_down("left", stop)
+        .child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.accent).spin(900))
+        .child(
+          div()
+            .flex_1()
+            .min_w(0)
+            .truncate()
+            .text_size(11.5)
+            .font_medium()
+            .text_color(t.foreground)
+            .child(
+              `AI Review running (${activeRun.targetLabel || "agy"}) on ${scopeText}${
+                elapsed ? ` · ${elapsed}` : ""
+              }…`
+            )
+        )
+        .child(
+          h_flex()
+            .id("pr-ai-banner-cancel")
+            .h(22)
+            .px(8)
+            .flex_none()
+            .items_center()
+            .rounded(5)
+            .border_1()
+            .border_color(alpha(t.ansi1, "55"))
+            .bg(alpha(t.ansi1, "18"))
+            .text_size(10.5)
+            .font_semibold()
+            .text_color(t.ansi1)
+            .hover((s) => s.bg(alpha(t.ansi1, "2a")))
+            .cursor_pointer()
+            .on_click((_e, cx) => this.cancelAiReview(cx))
+            .child("Cancel")
+        );
+    }
+
+    const activeError = this.activeAiError();
+    if (activeError) {
+      return h_flex()
+        .flex_none()
+        .px(12)
+        .py(7)
+        .gap(7)
+        .items_center()
+        .bg(alpha(t.ansi1, "18"))
+        .border_b(1)
+        .border_color(alpha(t.ansi1, "44"))
+        .on_mouse_down("left", stop)
+        .child(div().size(6).flex_none().rounded(3).bg(t.ansi1))
+        .child(
+          div()
+            .flex_1()
+            .min_w(0)
+            .truncate()
+            .text_size(11.5)
+            .text_color(t.ansi1)
+            .tooltip(String(activeError.message || "AI review failed"))
+            .child(`AI Review failed: ${activeError.message || "Unknown error"}`)
+        )
+        .child(
+          h_flex()
+            .id("pr-ai-banner-retry")
+            .h(22)
+            .px(8)
+            .flex_none()
+            .items_center()
+            .rounded(5)
+            .border_1()
+            .border_color(alpha(t.accent, "55"))
+            .bg(alpha(t.accent, "1c"))
+            .text_size(10.5)
+            .font_semibold()
+            .text_color(t.accent)
+            .hover((s) => s.bg(alpha(t.accent, "2c")))
+            .cursor_pointer()
+            .on_click((_e, cx) => this.runAiReview(cx))
+            .child("Retry")
+        )
+        .child(
+          div()
+            .id("pr-ai-banner-err-dismiss")
+            .size(18)
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(4)
+            .text_color(t.ansi1)
+            .hover((s) => s.bg(alpha(t.ansi1, "24")))
+            .cursor_pointer()
+            .tooltip("Dismiss")
+            .on_click((_e, cx) => {
+              if (this.repoKey) this.aiErrors.delete(this.repoKey);
+              cx.notify();
+            })
+            .child(svg("mods/partial-github-pr/x.svg").size(10))
+        );
+    }
+
+    if (!this.hasUnseenAiReview()) return null;
+    const rev = this.latestAiReview();
+    if (!rev) return null;
+
+    const findings = this.commentsForAiReview(rev, { preferPending: true });
+    const sevCounts = { bug: 0, warning: 0, suggestion: 0, nit: 0 };
+    for (const c of findings) {
+      if (c.severity && Object.prototype.hasOwnProperty.call(sevCounts, c.severity)) {
+        sevCounts[c.severity]++;
+      } else {
+        sevCounts.suggestion++;
+      }
+    }
+    const sevChips = [
+      { key: "bug", label: "bug", color: t.ansi1, count: sevCounts.bug },
+      { key: "warning", label: "warn", color: t.blocked, count: sevCounts.warning },
+      { key: "suggestion", label: "suggestion", color: t.accent, count: sevCounts.suggestion },
+      { key: "nit", label: "nit", color: t.dim, count: sevCounts.nit },
+    ].filter((s) => s.count > 0);
+
+    const modelShort = rev.modelLabel || rev.model || null;
+    const meta = [
+      modelShort ? `${modelShort} · ${rev.effort || "high"}` : `agy · ${rev.effort || "high"}`,
+      rev.usedRepoInstruction ? "REVIEW.md" : null,
+      formatTimeAgo(rev.createdAt) || null,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+
+    const copied = this.aiBannerCopiedId === rev.id;
+    const sendingAi = this.sending && this.sendingAction === "ai_send";
+    const sendLabel = sendingAi
+      ? "Sending…"
+      : target
+      ? findings.length > 0
+        ? `Send to ${target.name} (${findings.length})`
+        : `Send to ${target.name}`
+      : "Copy for agent";
+    const sendTooltip = target
+      ? `Send AI review summary${
+          findings.length ? ` and ${findings.length} finding${findings.length === 1 ? "" : "s"}` : ""
+        } to ${target.name} (${target.address})`
+      : "Copy formatted AI review prompt to clipboard";
+
+    return v_flex()
+      .flex_none()
+      .bg(alpha(t.ansi2, "10"))
+      .border_b(1)
+      .border_color(alpha(t.ansi2, "55"))
+      .px(10)
+      .py(7)
+      .gap(6)
+      .on_mouse_down("left", stop)
+      // Banner header row
+      .child(
+        h_flex()
+          .gap(5)
+          .items_center()
+          .child(
+            h_flex()
+              .id("pr-ai-banner-toggle")
+              .gap(5)
+              .min_w(0)
+              .items_center()
+              .cursor_pointer()
+              .on_click((_e, cx) => {
+                this.aiBannerExpanded = !this.aiBannerExpanded;
+                cx.notify();
+              })
+              .child(
+                svg(
+                  this.aiBannerExpanded
+                    ? "mods/partial-github-pr/chevron-down.svg"
+                    : "mods/partial-github-pr/chevron-right.svg"
+                )
+                  .size(10)
+                  .flex_none()
+                  .text_color(t.ansi2)
+              )
+              .child(svg("mods/partial-github-pr/sparkle.svg").size(11).flex_none().text_color(t.ansi2))
+              .child(
+                div()
+                  .flex_none()
+                  .text_size(11.5)
+                  .font_semibold()
+                  .text_color(t.ansi2)
+                  .child("AI Review done")
+              )
+          )
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .truncate()
+              .text_size(10.5)
+              .text_color(t.dim)
+              .child(meta)
+          )
+          .when(sevChips.length === 0, (row) =>
+            row.child(
+              div()
+                .px(5)
+                .py(1)
+                .flex_none()
+                .rounded(4)
+                .bg(alpha(t.ansi2, "22"))
+                .text_size(10)
+                .font_semibold()
+                .text_color(t.ansi2)
+                .child("No issues")
+            )
+          )
+          .children(
+            sevChips.map((chip) =>
+              div()
+                .px(5)
+                .py(1)
+                .flex_none()
+                .rounded(4)
+                .bg(alpha(chip.color, "22"))
+                .text_size(10)
+                .font_semibold()
+                .text_color(chip.color)
+                .child(`${chip.count} ${chip.label}`)
+            )
+          )
+          .child(
+            div()
+              .id("pr-ai-banner-dismiss")
+              .size(18)
+              .flex_none()
+              .flex()
+              .items_center()
+              .justify_center()
+              .rounded(4)
+              .text_color(t.dim)
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .cursor_pointer()
+              .tooltip("Dismiss banner (review remains in Conversation)")
+              .on_click((_e, cx) => this.dismissAiReviewBanner(cx))
+              .child(svg("mods/partial-github-pr/x.svg").size(10))
+          )
+      )
+      // Expanded summary + clickable findings list
+      .when(this.aiBannerExpanded && (Boolean(rev.summary) || findings.length > 0), (el) =>
+        el.child(
+          v_flex()
+            .id("pr-ai-banner-body")
+            .max_h(175)
+            .overflow_y_scroll()
+            .gap(5)
+            .rounded(6)
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.border)
+            .p(8)
+            .when(Boolean(rev.summary), (box) =>
+              box.child(div().text_size(11.5).text_color(t.foreground).child(rev.summary))
+            )
+            .when(findings.length > 0, (box) =>
+              box.child(
+                v_flex()
+                  .gap(3)
+                  .when(Boolean(rev.summary), (list) => list.pt(5).border_t(1).border_color(t.border))
+                  .children(
+                    findings.map((c) => {
+                      const lineRef = c.line ? `L${c.line}` : c.oldLine ? `old L${c.oldLine}` : "diff";
+                      const sevColor =
+                        c.severity === "bug"
+                          ? t.ansi1
+                          : c.severity === "warning"
+                          ? t.blocked
+                          : c.severity === "nit"
+                          ? t.dim
+                          : t.accent;
+                      const fileName = (c.file || "").split("/").pop() || c.file;
+                      return h_flex()
+                        .id(`pr-ai-banner-finding-${c.id}`)
+                        .px(6)
+                        .py(4)
+                        .gap(6)
+                        .items_center()
+                        .rounded(5)
+                        .bg(t.background)
+                        .hover((s) => s.bg(t.hover))
+                        .cursor_pointer()
+                        .tooltip(`${c.file}:${lineRef} — click to open in Files changed`)
+                        .on_click((_e, cx) => this.selectFile(c.file, cx))
+                        .child(div().size(6).flex_none().rounded(3).bg(sevColor))
+                        .child(
+                          div()
+                            .flex_none()
+                            .max_w(165)
+                            .truncate()
+                            .text_size(10.5)
+                            .font_medium()
+                            .text_color(t.accent)
+                            .child(`${fileName}:${lineRef}`)
+                        )
+                        .child(
+                          div()
+                            .flex_1()
+                            .min_w(0)
+                            .truncate()
+                            .text_size(10.5)
+                            .text_color(t.muted)
+                            .child(c.body)
+                        );
+                    })
+                  )
+              )
+            )
+        )
+      )
+      // Action row: Send to main agent | Copy | Conversation
+      .child(
+        h_flex()
+          .gap(6)
+          .items_center()
+          .child(
+            h_flex()
+              .id("pr-ai-banner-send")
+              .h(24)
+              .px(9)
+              .gap(5)
+              .flex_none()
+              .items_center()
+              .rounded(5)
+              .bg(t.accent)
+              .text_size(11)
+              .font_semibold()
+              .text_color(inkOn(t.accent))
+              .when(!this.sending, (btn) => btn.hover((s) => s.opacity(0.9)).cursor_pointer())
+              .when(this.sending && !sendingAi, (btn) => btn.opacity(0.5))
+              .tooltip(sendTooltip)
+              .on_click((_e, cx) => this.sendAiReviewToAgent(rev, cx))
+              .child(
+                sendingAi
+                  ? svg("mods/workspace-chrome/spinner.svg").size(10).spin(900)
+                  : svg("mods/partial-github-pr/comment.svg").size(10)
+              )
+              .child(sendLabel)
+          )
+          .child(
+            h_flex()
+              .id("pr-ai-banner-copy")
+              .h(24)
+              .px(8)
+              .gap(4)
+              .flex_none()
+              .items_center()
+              .rounded(5)
+              .border_1()
+              .border_color(t.border)
+              .bg(t.raised)
+              .text_size(10.5)
+              .text_color(copied ? t.ansi2 : t.muted)
+              .hover((s) => s.bg(t.hover).text_color(copied ? t.ansi2 : t.foreground))
+              .cursor_pointer()
+              .tooltip("Copy formatted AI review prompt to clipboard")
+              .on_click((_e, cx) => this.copyAiReview(rev, cx))
+              .child(
+                svg(copied ? "mods/partial-github-pr/check.svg" : "mods/partial-github-pr/copy.svg").size(10)
+              )
+              .child(copied ? "Copied" : "Copy")
+          )
+          .when(this.tab !== "conversation", (row) =>
+            row.child(
+              h_flex()
+                .id("pr-ai-banner-view-conv")
+                .h(24)
+                .px(8)
+                .flex_none()
+                .items_center()
+                .rounded(5)
+                .text_size(10.5)
+                .text_color(t.muted)
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .cursor_pointer()
+                .tooltip("Open Conversation tab to see all review findings")
+                .on_click((_e, cx) => {
+                  this.tab = "conversation";
+                  cx.notify();
+                })
+                .child("Open Conversation")
+            )
+          )
+      );
+  }
+
+  renderConversationTab(t, target, stop) {
     const repo = this.repo;
     const files = this.visibleBaseFiles();
     const commits = repo?.commits ?? [];
@@ -2941,24 +3638,103 @@ export default class PartialGithubPR extends View {
                     .when(Boolean(rev.summary), (r) =>
                       r.child(div().text_size(12).text_color(t.foreground).child(rev.summary))
                     )
-                    .when(isAiReview, (r) =>
-                      r.child(
-                        div()
-                          .text_size(11)
-                          .text_color(t.muted)
-                          .child(
-                            rev.commentCount > 0
-                              ? `Queued ${rev.commentCount} inline comment${
-                                  rev.commentCount === 1 ? "" : "s"
-                                } across ${rev.fileCount || 1} reviewed file${
-                                  (rev.fileCount || 1) === 1 ? "" : "s"
-                                }.`
-                              : `Reviewed ${rev.fileCount || 1} file${
-                                  (rev.fileCount || 1) === 1 ? "" : "s"
-                                } — no inline issues found.`
-                          )
-                      )
-                    )
+                    .when(isAiReview, (r) => {
+                      const revFindings = this.commentsForAiReview(rev, { preferPending: true });
+                      const revCopied = this.aiBannerCopiedId === rev.id;
+                      const sendingAi = this.sending && this.sendingAction === "ai_send";
+                      const hasPending = revFindings.some((c) => c.status === "pending");
+                      return r
+                        .child(
+                          div()
+                            .text_size(11)
+                            .text_color(t.muted)
+                            .child(
+                              rev.commentCount > 0
+                                ? `Queued ${rev.commentCount} inline comment${
+                                    rev.commentCount === 1 ? "" : "s"
+                                  } across ${rev.fileCount || 1} reviewed file${
+                                    (rev.fileCount || 1) === 1 ? "" : "s"
+                                  }.`
+                                : `Reviewed ${rev.fileCount || 1} file${
+                                    (rev.fileCount || 1) === 1 ? "" : "s"
+                                  } — no inline issues found.`
+                            )
+                        )
+                        .child(
+                          h_flex()
+                            .pt(3)
+                            .gap(6)
+                            .items_center()
+                            .on_mouse_down("left", stop)
+                            .child(
+                              h_flex()
+                                .id(`pr-rev-send-${rev.id}`)
+                                .h(22)
+                                .px(8)
+                                .gap(4)
+                                .flex_none()
+                                .items_center()
+                                .rounded(5)
+                                .border_1()
+                                .border_color(alpha(t.accent, "66"))
+                                .bg(alpha(t.accent, "20"))
+                                .text_size(10.5)
+                                .font_semibold()
+                                .text_color(t.accent)
+                                .when(!this.sending, (btn) =>
+                                  btn.hover((s) => s.bg(alpha(t.accent, "32"))).cursor_pointer()
+                                )
+                                .when(this.sending && !sendingAi, (btn) => btn.opacity(0.5))
+                                .tooltip(
+                                  target
+                                    ? `Send this AI review to ${target.name} (${target.address})`
+                                    : "Copy formatted AI review prompt to clipboard"
+                                )
+                                .on_click((_e, cx) => this.sendAiReviewToAgent(rev, cx))
+                                .child(
+                                  sendingAi
+                                    ? svg("mods/workspace-chrome/spinner.svg").size(10).spin(900)
+                                    : svg("mods/partial-github-pr/comment.svg").size(10)
+                                )
+                                .child(
+                                  sendingAi
+                                    ? "Sending…"
+                                    : target
+                                    ? hasPending
+                                      ? `Send to ${target.name}`
+                                      : `Send to ${target.name} again`
+                                    : "Copy for agent"
+                                )
+                            )
+                            .child(
+                              h_flex()
+                                .id(`pr-rev-copy-${rev.id}`)
+                                .h(22)
+                                .px(7)
+                                .gap(4)
+                                .flex_none()
+                                .items_center()
+                                .rounded(5)
+                                .border_1()
+                                .border_color(t.border)
+                                .bg(t.raised)
+                                .text_size(10.5)
+                                .text_color(revCopied ? t.ansi2 : t.muted)
+                                .hover((s) => s.bg(t.hover).text_color(revCopied ? t.ansi2 : t.foreground))
+                                .cursor_pointer()
+                                .tooltip("Copy formatted AI review prompt")
+                                .on_click((_e, cx) => this.copyAiReview(rev, cx))
+                                .child(
+                                  svg(
+                                    revCopied
+                                      ? "mods/partial-github-pr/check.svg"
+                                      : "mods/partial-github-pr/copy.svg"
+                                  ).size(10)
+                                )
+                                .child(revCopied ? "Copied" : "Copy")
+                            )
+                        );
+                    })
                     .when(!isAiReview && rev.commentCount > 0, (r) =>
                       r.child(
                         div()
@@ -2998,8 +3774,10 @@ export default class PartialGithubPR extends View {
     }
 
     const chips = extensionChips(allFiles);
-    const files = filterFiles(allFiles, this.extFilter, this.filterQuery);
-    const isFiltered = Boolean(this.extFilter || this.filterQuery.trim());
+    const commentedPaths = new Set((this.review?.comments ?? []).map((c) => c.file));
+    const commentedFilesCount = allFiles.filter((f) => commentedPaths.has(f.path)).length;
+    const files = this.filteredFilesForView(allFiles);
+    const isFiltered = Boolean(this.extFilter || this.filterQuery.trim() || this.commentedOnly);
     const allHiddenByIgnore = rawFiles.length > 0 && allFiles.length === 0 && this.hideIgnored;
     const hideIgnoredTooltip = this.hideIgnored
       ? ignoredCount > 0
@@ -3154,7 +3932,7 @@ export default class PartialGithubPR extends View {
                   )
                 )
             )
-            .when(chips.length > 1, (bar) =>
+            .when(chips.length > 1 || commentedFilesCount > 0, (bar) =>
               bar.child(
                 h_flex()
                   .gap(4)
@@ -3169,20 +3947,54 @@ export default class PartialGithubPR extends View {
                       .items_center()
                       .rounded(10)
                       .border_1()
-                      .border_color(!this.extFilter ? t.accent : t.border)
-                      .bg(!this.extFilter ? alpha(t.accent, "20") : t.raised)
+                      .border_color(!this.extFilter && !this.commentedOnly ? t.accent : t.border)
+                      .bg(!this.extFilter && !this.commentedOnly ? alpha(t.accent, "20") : t.raised)
                       .text_size(10.5)
-                      .when(!this.extFilter, (c) => c.font_semibold().text_color(t.foreground))
-                      .when(Boolean(this.extFilter), (c) => c.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+                      .when(!this.extFilter && !this.commentedOnly, (c) => c.font_semibold().text_color(t.foreground))
+                      .when(Boolean(this.extFilter || this.commentedOnly), (c) =>
+                        c.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+                      )
                       .cursor_pointer()
                       .on_mouse_down("left", stop)
                       .on_click((_e, cx) => {
                         this.extFilter = null;
+                        this.commentedOnly = false;
                         this.ensureSelectedInFiltered(cx);
                         cx.notify();
                       })
                       .child("All")
                       .child(div().text_size(9.5).text_color(t.dim).child(String(allFiles.length)))
+                  )
+                  .when(commentedFilesCount > 0, (row) =>
+                    row.child(
+                      h_flex()
+                        .id("pr-filter-commented")
+                        .h(20)
+                        .px(7)
+                        .gap(4)
+                        .items_center()
+                        .rounded(10)
+                        .border_1()
+                        .border_color(this.commentedOnly ? t.accent : alpha(t.accent, "55"))
+                        .bg(this.commentedOnly ? alpha(t.accent, "28") : alpha(t.accent, "12"))
+                        .text_size(10.5)
+                        .when(this.commentedOnly, (c) => c.font_semibold().text_color(t.foreground))
+                        .when(!this.commentedOnly, (c) =>
+                          c.text_color(t.accent).hover((s) => s.bg(alpha(t.accent, "22")))
+                        )
+                        .cursor_pointer()
+                        .tooltip("Show only files with review comments")
+                        .on_mouse_down("left", stop)
+                        .on_click((_e, cx) => this.toggleCommentedOnly(cx))
+                        .child("Commented")
+                        .child(
+                          div()
+                            .text_size(9.5)
+                            .font_semibold()
+                            .text_color(t.accent)
+                            .child(String(commentedFilesCount))
+                        )
+                    )
                   )
                   .children(
                     chips.map(({ ext, count }) => {
@@ -4729,14 +5541,18 @@ export default class PartialGithubPR extends View {
               .text_size(11.5)
               .font_semibold()
               .text_color(t.foreground)
-              .hover((s) => s.bg(t.hover))
-              .cursor_pointer()
-              .tooltip("Send review summary and inline comments to the agent")
+              .when(!this.sending, (btn) => btn.hover((s) => s.bg(t.hover)).cursor_pointer())
+              .when(this.sending && this.sendingAction !== "submit", (btn) => btn.opacity(0.5))
+              .tooltip("Send review note and queued inline comments to the agent")
               .on_mouse_down("left", stop)
               .on_click((_e, cx) => this.submitReview("submit", cx))
-              .child(svg("mods/partial-github-pr/comment.svg").size(12).text_color(t.muted))
               .child(
-                this.sending
+                this.sending && this.sendingAction === "submit"
+                  ? svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.accent).spin(900)
+                  : svg("mods/partial-github-pr/comment.svg").size(12).text_color(t.muted)
+              )
+              .child(
+                this.sending && this.sendingAction === "submit"
                   ? "Sending…"
                   : pendingCount > 0
                   ? `Submit (${pendingCount})`
@@ -4756,13 +5572,21 @@ export default class PartialGithubPR extends View {
               .text_size(11.5)
               .font_semibold()
               .text_color(inkOn(t.ansi2))
-              .hover((s) => s.opacity(0.9))
-              .cursor_pointer()
-              .tooltip(createPrHint)
+              .when(!this.sending, (btn) => btn.hover((s) => s.opacity(0.9)).cursor_pointer())
+              .when(this.sending && this.sendingAction !== "create_pr", (btn) => btn.opacity(0.5))
+              .tooltip(
+                pendingCount > 0
+                  ? `${createPrHint} (queued review comments are only sent via Submit)`
+                  : createPrHint
+              )
               .on_mouse_down("left", stop)
               .on_click((_e, cx) => this.submitReview("create_pr", cx))
-              .child(svg("mods/partial-github-pr/pr.svg").size(12))
-              .child("Create PR")
+              .child(
+                this.sending && this.sendingAction === "create_pr"
+                  ? svg("mods/workspace-chrome/spinner.svg").size(12).spin(900)
+                  : svg("mods/partial-github-pr/pr.svg").size(12)
+              )
+              .child(this.sending && this.sendingAction === "create_pr" ? "Sending…" : "Create PR")
           )
       );
   }
@@ -4826,7 +5650,15 @@ export default class PartialGithubPR extends View {
       .child(this.renderHeader(t, target, stop))
       .child(this.renderAgentStrip(t, target, targets, stop))
       .child(this.renderTabs(t, stop))
-      .child(this.tab === "conversation" ? this.renderConversationTab(t) : this.renderFilesTab(t, stop))
+      .map((el) => {
+        const banner = this.renderAiReviewBanner(t, target, stop);
+        return banner ? el.child(banner) : el;
+      })
+      .child(
+        this.tab === "conversation"
+          ? this.renderConversationTab(t, target, stop)
+          : this.renderFilesTab(t, stop)
+      )
       .child(this.renderFooter(t, target, stop));
   }
 }

@@ -318,8 +318,12 @@ export default class Tabs extends View {
         .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
         .on_click((_e, cx) => this.choosePanel(space, on ? null : id, cx)).child(svg(icon).size(14)).when(panelLabels, el => el.child(labelText));
     };
+    const prAiReviewing = Boolean(prBadge?.aiReviewing);
+    const prAiDone = Boolean(prBadge?.aiDone);
     const prDotColor =
-      prBadge?.status === "pr_created" || prBadge?.status === "approved"
+      prAiDone
+        ? t.ansi2
+        : prBadge?.status === "pr_created" || prBadge?.status === "approved"
         ? t.ansi2
         : prBadge?.status === "submitted" || prBadge?.status === "changes_requested"
         ? t.blocked
@@ -330,10 +334,14 @@ export default class Tabs extends View {
       .text_size(12.5).when(prOpen, el => el.bg(t.selected)).text_color(prOpen ? t.foreground : t.muted)
       .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
       .on_click(() => run("layout.toggle", { id: "pr-panel" }))
-      .child(svg("mods/partial-github-pr-tabs/pr.svg").size(14).text_color(prDotColor ?? (prOpen ? t.foreground : t.muted)))
+      .child(
+        prAiReviewing
+          ? svg("mods/workspace-chrome/spinner.svg").size(14).text_color(t.accent).spin(900)
+          : svg("mods/partial-github-pr-tabs/pr.svg").size(14).text_color(prDotColor ?? (prOpen ? t.foreground : t.muted))
+      )
       .when(panelLabels, el => el.child("PR"))
-      .when(prPending > 0, el => el.child(div().h(16).px(5).rounded(8).flex().items_center().justify_center().bg(t.accent).text_color(t.accent_foreground).text_size(10).font_semibold().child(String(prPending))))
-      .when(prPending === 0 && Boolean(prDotColor), el => el.child(div().size(6).rounded(3).bg(prDotColor)));
+      .when(!prAiReviewing && prPending > 0, el => el.child(div().h(16).px(5).rounded(8).flex().items_center().justify_center().bg(t.accent).text_color(t.accent_foreground).text_size(10).font_semibold().child(String(prPending))))
+      .when(!prAiReviewing && prPending === 0 && Boolean(prDotColor), el => el.child(div().size(6).rounded(3).bg(prDotColor)));
     const windowIcon = name => svg(`mods/tabs/win-${name}.svg`).size(windows && !compact ? 16 : 14);
     const captionSize = compact ? 20 : windows ? 28 : 22;
     return h_flex().id("sheet-tab-row").relative().size_full().min_w(0).pl(left).pr(right)

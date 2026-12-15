@@ -113,8 +113,10 @@ export function buildReviewPrompt({ verdict, repo, summary, comments }) {
     } else {
       lines.push("Looks good! Please commit any remaining changes, push this branch, and create a pull request.");
     }
-  } else {
+  } else if (comments.length > 0) {
     lines.push("Please address these review comments and let me know once the diff is ready for re-review.");
+  } else {
+    lines.push("Please address this review feedback and let me know once the diff is ready for re-review.");
   }
 
   return lines.join("\n");
@@ -146,11 +148,37 @@ export function buildConflictResolvePrompt({ repo, conflicts }) {
   return lines.join("\n");
 }
 
+function parseHcJson(stdout) {
+  if (typeof stdout !== "string") return null;
+  const trimmed = stdout.trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+}
+
 export async function dispatchReviewToAgent(targetAddress, promptText) {
-  const res = await hc(["send", targetAddress, promptText]);
+  const res = await hc(["send", "--json", targetAddress, promptText]);
   if (res.code !== 0) {
     const err = (res.stderr || res.stdout || "hc send failed").trim();
     throw new Error(err);
   }
-  return res;
+  const parsed = parseHcJson(res.stdout);
+  let retriedEnter = false;
+  // Some TUI agents (e.g. Claude Code on long multi-line bracketed pastes) can absorb the
+  // initial Enter sent right after paste, leaving the prompt unsubmitted in the input buffer.
+  // When hc reports started === false on a non-working agent, send a follow-up Enter key.
+  if (parsed && parsed.started === false && parsed.status !== "working") {
+    const keyRes = await hc(["keys", targetAddress, "enter"]).catch(() => null);
+    retriedEnter = Boolean(keyRes && keyRes.code === 0);
+  }
+  return {
+    ...res,
+    started: parsed?.started ?? null,
+    status: parsed?.status ?? null,
+    turn: parsed?.turn ?? null,
+    retriedEnter,
+  };
 }

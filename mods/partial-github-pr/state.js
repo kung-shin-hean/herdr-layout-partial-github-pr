@@ -174,10 +174,11 @@ export function emptyReview() {
   return {
     status: "open", // "open" | "approved" | "changes_requested"
     comments: [],   // { id, file, line, oldLine, kind, code, body, status: "pending"|"sent"|"resolved", createdAt }
-    reviews: [],    // { id, verdict: "approve"|"request_changes"|"comment", summary, commentCount, agentAddress, agentName, createdAt }
+    reviews: [],    // { id, verdict: "approve"|"request_changes"|"comment"|"ai_review"|"submit"|"create_pr", summary, commentCount, agentAddress, agentName, createdAt }
     viewedFiles: {},
     baseOverride: "__auto__",
     modeOverride: "auto", // "auto" | "worktree"
+    dismissedAiReviewId: null,
   };
 }
 
@@ -206,20 +207,24 @@ export function saveReview(key, data) {
   writeStore(store);
 }
 
-export function syncBadge(review, fileCount = 0) {
+export function syncBadge(review, fileCount = 0, { aiReviewing = false, aiDone = false } = {}) {
   if (checking()) return;
   const pending = (review?.comments ?? []).filter((c) => c.status === "pending").length;
   const next = {
     pending,
     status: review?.status ?? "open",
     files: fileCount,
+    aiReviewing: Boolean(aiReviewing),
+    aiDone: Boolean(aiDone),
   };
   const prev = shared("partial-github-pr.badge");
   if (
     prev &&
     prev.pending === next.pending &&
     prev.status === next.status &&
-    prev.files === next.files
+    prev.files === next.files &&
+    Boolean(prev.aiReviewing) === next.aiReviewing &&
+    Boolean(prev.aiDone) === next.aiDone
   ) {
     return;
   }
