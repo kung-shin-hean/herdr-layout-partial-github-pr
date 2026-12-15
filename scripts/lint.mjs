@@ -10,7 +10,8 @@ const REPO_ROOT = path.resolve(__dirname, "..");
 const LOCAL_MOD_NAMES = new Set(
   fs
     .readdirSync(path.join(REPO_ROOT, "mods"), { withFileTypes: true })
-    .filter((d) => d.isDirectory())
+    // Hidden folders (e.g. tool state like .claude/) are not mods; Herdr ignores them too.
+    .filter((d) => d.isDirectory() && !d.name.startsWith("."))
     .map((d) => d.name)
 );
 
@@ -335,7 +336,7 @@ export function lintSourceFile(relPath, source, { repoRoot = REPO_ROOT, localMod
     }
   }
 
-  // Rule 9: dispatchReviewToAgent must use `hc send --json` and retry Enter when started === false
+  // Rule 9: dispatchReviewToAgent must use `hc send --json` and never press a blind Enter after it
   if (relPath.endsWith("mods/partial-github-pr/agent.js")) {
     for (const block of findMethodBlock(clean, "dispatchReviewToAgent")) {
       if (!/hc\s*\(\s*\[\s*["']send["']\s*,\s*["']--json["']/.test(block.body)) {
@@ -345,10 +346,12 @@ export function lintSourceFile(relPath, source, { repoRoot = REPO_ROOT, localMod
           block.start
         );
       }
-      if (!/started\s*===\s*false/.test(block.body) || !/hc\s*\(\s*\[\s*["']keys["']/.test(block.body)) {
+      // `hc keys` does not wait for a person's unsent draft, so an extra Enter can submit
+      // whatever the developer is typing in that terminal. `hc send` already submits.
+      if (/hc\s*\(\s*\[\s*["']keys["']/.test(block.body)) {
         push(
-          "hc-send-enter-fallback",
-          "dispatchReviewToAgent() must send a follow-up `hc keys <target> enter` when `started === false` (non-working agent) so pasted prompts do not stall in the terminal input buffer.",
+          "hc-send-no-blind-enter",
+          "dispatchReviewToAgent() must not press keys (`hc keys … enter`) after `hc send`: it does not wait for the developer's unsent draft and can submit it. Report `started === false` to the developer instead.",
           block.start
         );
       }

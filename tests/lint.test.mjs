@@ -75,7 +75,7 @@ test("lint rule: refresh-reload-review-on-visit catches missing visiting reload"
   assert.ok(errs.some((e) => e.rule === "refresh-reload-review-on-visit"));
 });
 
-test("lint rule: hc-send-must-use-json and hc-send-enter-fallback catch raw hc send", () => {
+test("lint rule: hc-send-must-use-json catches raw hc send", () => {
   const bad = `
     export async function dispatchReviewToAgent(targetAddress, promptText) {
       const res = await hc(["send", targetAddress, promptText]);
@@ -84,7 +84,19 @@ test("lint rule: hc-send-must-use-json and hc-send-enter-fallback catch raw hc s
   `;
   const errs = lintSourceFile("mods/partial-github-pr/agent.js", bad);
   assert.ok(errs.some((e) => e.rule === "hc-send-must-use-json"));
-  assert.ok(errs.some((e) => e.rule === "hc-send-enter-fallback"));
+  assert.ok(!errs.some((e) => e.rule === "hc-send-no-blind-enter"));
+});
+
+test("lint rule: hc-send-no-blind-enter catches an Enter pressed after hc send", () => {
+  const bad = `
+    export async function dispatchReviewToAgent(targetAddress, promptText) {
+      const res = await hc(["send", "--json", targetAddress, promptText]);
+      if (JSON.parse(res.stdout).started === false) await hc(["keys", targetAddress, "enter"]);
+      return res;
+    }
+  `;
+  const errs = lintSourceFile("mods/partial-github-pr/agent.js", bad);
+  assert.ok(errs.some((e) => e.rule === "hc-send-no-blind-enter"));
 });
 
 test("lint rule: gpui-no-nullable-tooltip catches nullable tooltip arguments", () => {
