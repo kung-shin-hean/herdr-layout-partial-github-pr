@@ -5,6 +5,10 @@ const AI_CONFIG_KEY = "partial-github-pr.ai-config.v1";
 const AI_MODELS_KEY = "partial-github-pr.ai-models.v1";
 const HIDE_IGNORED_KEY = "partial-github-pr.hide-ignored.v1";
 const MD_VIEW_KEY = "partial-github-pr.md-view.v1";
+const AI_RUNS_KEY = "partial-github-pr.ai-runs.v1";
+const AI_LOOKUPS_KEY = "partial-github-pr.ai-lookups.v1";
+const AI_ERRORS_KEY = "partial-github-pr.ai-errors.v1";
+export const AI_PROVIDERS = ["agy", "claude"];
 const MAX_AI_INSTRUCTION_CHARS = 12000;
 const MAX_AI_MODEL_CHARS = 120;
 export const DEFAULT_AI_TIMEOUT_MINUTES = 30;
@@ -111,10 +115,17 @@ export function saveCachedAgyModels(models) {
 export const DEFAULT_AI_INSTRUCTION =
   "Focus on bugs, logic errors, edge cases, regressions, security issues, and maintainability. Be concise and high-signal; skip trivial formatting or style nitpicks.";
 
+export function sanitizeAiProvider(raw) {
+  return raw === "claude" ? "claude" : "agy";
+}
+
 export function defaultAiConfig() {
   return {
+    provider: "agy", // "agy" | "claude"
     effort: "high", // "high" | "xhigh"
-    model: "",
+    model: "", // agy model (family key or variant id)
+    claudeModel: "", // claude CLI model alias or full id
+
     instruction: DEFAULT_AI_INSTRUCTION,
     timeoutMinutes: DEFAULT_AI_TIMEOUT_MINUTES, // 0 = no limit, 1..240 minutes
   };
@@ -129,9 +140,11 @@ export function loadAiConfig() {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return defaults;
     const effort = parsed.effort === "xhigh" ? "xhigh" : "high";
     const model = sanitizeAiModel(parsed.model);
+    const claudeModel = sanitizeAiModel(parsed.claudeModel);
+    const provider = sanitizeAiProvider(parsed.provider);
     const instruction = sanitizeAiInstruction(parsed.instruction, defaults.instruction);
     const timeoutMinutes = sanitizeAiTimeoutMinutes(parsed.timeoutMinutes, defaults.timeoutMinutes);
-    return { effort, model, instruction, timeoutMinutes };
+    return { provider, effort, model, claudeModel, instruction, timeoutMinutes };
   } catch {
     return defaults;
   }
@@ -141,8 +154,10 @@ export function saveAiConfig(config) {
   if (checking() || !config || typeof config !== "object" || Array.isArray(config)) return;
   try {
     const clean = {
+      provider: sanitizeAiProvider(config.provider),
       effort: config.effort === "xhigh" ? "xhigh" : "high",
       model: sanitizeAiModel(config.model),
+      claudeModel: sanitizeAiModel(config.claudeModel),
       instruction: sanitizeAiInstruction(config.instruction, DEFAULT_AI_INSTRUCTION),
       timeoutMinutes: sanitizeAiTimeoutMinutes(config.timeoutMinutes, DEFAULT_AI_TIMEOUT_MINUTES),
     };
@@ -241,4 +256,114 @@ export function formatTimeAgo(ts) {
   const hours = Math.floor(mins / 60);
   if (hours < 24) return `${hours}h ago`;
   return `${Math.floor(hours / 24)}d ago`;
+}
+
+// ---- Background AI review runs ----
+// A review runs as a detached process that outlives this view: Herdr rebuilds the
+// panel whenever one of its files is saved, the layout changes or the panel closes,
+// and the old view's tasks stop. The run is recorded here so any copy of the panel
+// (the rebuilt one, or another window's) can pick it up, poll it, and apply the result.
+
+function readJsonKey(key) {
+  try {
+    const raw = localStorage.getItem(key);
+    const parsed = raw ? JSON.parse(raw) : {};
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+  } catch {}
+  return {};
+}
+
+/** Returns false when the write failed (e.g. storage full), so callers can react. */
+function writeJsonKey(key, value) {
+  if (checking()) return false;
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function loadAiRuns() {
+  return readJsonKey(AI_RUNS_KEY);
+}
+
+export function loadAiRun(repoKey) {
+  if (!repoKey) return null;
+  const run = loadAiRuns()[repoKey];
+  return run && typeof run === "object" ? run : null;
+}
+
+/** Returns whether the run was stored; an unstored run could never be picked up again. */
+export function saveAiRun(repoKey, run) {
+  if (!repoKey) return false;
+  const runs = loadAiRuns();
+  runs[repoKey] = run;
+  return writeJsonKey(AI_RUNS_KEY, runs);
+}
+
+/** Merges fields into the run only while it is still the same run (same runId). */
+export function updateAiRun(repoKey, runId, patch) {
+  const runs = loadAiRuns();
+  const cur = runs[repoKey];
+  if (!cur || cur.runId !== runId) return null;
+  runs[repoKey] = { ...cur, ...patch };
+  writeJsonKey(AI_RUNS_KEY, runs);
+  return runs[repoKey];
+}
+
+/** Removes the run only if it is still the given run; returns whether it did. */
+export function takeAiRun(repoKey, runId) {
+  const runs = loadAiRuns();
+  const cur = runs[repoKey];
+  if (!cur || (runId != null && cur.runId !== runId)) return false;
+  delete runs[repoKey];
+  writeJsonKey(AI_RUNS_KEY, runs);
+  if (cur.runId) removeAiLookup(cur.runId);
+  return true;
+}
+
+export function saveAiLookup(runId, entries) {
+  if (!runId) return false;
+  const all = readJsonKey(AI_LOOKUPS_KEY);
+  all[runId] = entries;
+  // Lookups belong to live runs only; keep the newest few in case of leaks.
+  const ids = Object.keys(all);
+  while (ids.length > 6) delete all[ids.shift()];
+  return writeJsonKey(AI_LOOKUPS_KEY, all);
+}
+
+export function loadAiLookup(runId) {
+  const entries = readJsonKey(AI_LOOKUPS_KEY)[runId];
+  return Array.isArray(entries) ? entries : [];
+}
+
+export function removeAiLookup(runId) {
+  const all = readJsonKey(AI_LOOKUPS_KEY);
+  if (!(runId in all)) return;
+  delete all[runId];
+  writeJsonKey(AI_LOOKUPS_KEY, all);
+}
+
+export function loadAiError(repoKey) {
+  if (!repoKey) return null;
+  const err = readJsonKey(AI_ERRORS_KEY)[repoKey];
+  return err && typeof err === "object" ? err : null;
+}
+
+export function saveAiError(repoKey, error) {
+  if (!repoKey) return;
+  const all = readJsonKey(AI_ERRORS_KEY);
+  all[repoKey] = error;
+  const keys = Object.keys(all);
+  while (keys.length > 20) delete all[keys.shift()];
+  writeJsonKey(AI_ERRORS_KEY, all);
+}
+
+export function clearAiError(repoKey) {
+  if (!repoKey) return;
+  const all = readJsonKey(AI_ERRORS_KEY);
+  if (!(repoKey in all)) return;
+  delete all[repoKey];
+  writeJsonKey(AI_ERRORS_KEY, all);
 }

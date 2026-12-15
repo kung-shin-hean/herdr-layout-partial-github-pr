@@ -172,13 +172,18 @@ registerHooks({
               const script = args[1] || "";
               if (script.includes("mktemp -d")) {
                 const dir = "/tmp/herdr-agy-review.test-" + (env.nextRunId++);
-                env.detachedRuns.set(dir, { exit: null, stdout: "", stderr: "", args: args.slice(4), cwd: opts.cwd });
+                env.detachedRuns.set(dir, { exit: null, stdout: "", stderr: "", command: args[3], args: args.slice(4), cwd: opts.cwd, killed: false });
                 return { code: 0, stdout: "99999\\n" + dir + "\\n", stderr: "" };
               }
               if (script.includes('cat "$dir/stdout"')) {
                 const dir = args[3];
                 const run = env.detachedRuns.get(dir);
                 return { code: 0, stdout: run?.stdout ?? "", stderr: run?.stderr ?? "" };
+              }
+              if (script.includes("kill -TERM")) {
+                const run = env.detachedRuns.get(args[3]);
+                if (run) run.killed = true;
+                return { code: 0, stdout: "", stderr: "" };
               }
               if (script.includes("echo alive")) {
                 const dir = args[3];
@@ -520,55 +525,203 @@ test("Send to Agent works on both fresh AI reviews and legacy localStorage AI re
   assert.equal(view.review.dismissedAiReviewId, legacyRev.id);
 });
 
-test("dispatchReviewToAgent sends fallback Enter only when started === false on a non-working agent", async () => {
+test("dispatchReviewToAgent never presses a blind Enter and reports when the agent did not start", async () => {
   resetTestEnv();
 
-  // Case 1: TUI swallowed Enter after paste (started: false, status: done) -> sends fallback enter
-  env.hcHandler = async (args) => {
-    if (args[0] === "send") {
-      return { code: 0, stdout: JSON.stringify({ started: false, status: "done", turn: 8 }), stderr: "" };
-    }
-    return { code: 0, stdout: "{}", stderr: "" };
-  };
+  // Agent did not start (text may still be in its input): no `hc keys`, report notStarted.
+  env.hcHandler = async () => ({
+    code: 0,
+    stdout: JSON.stringify({ started: false, status: "done", turn: 8 }),
+    stderr: "",
+  });
   const r1 = await dispatchReviewToAgent("t2d", "multi\nline\nprompt");
-  assert.equal(r1.retriedEnter, true);
-  assert.deepEqual(env.hcCalls, [
-    ["send", "--json", "t2d", "multi\nline\nprompt"],
-    ["keys", "t2d", "enter"],
-  ]);
+  assert.equal(r1.notStarted, true);
+  assert.deepEqual(env.hcCalls, [["send", "--json", "t2d", "multi\nline\nprompt"]]);
 
-  // Case 2: Agent started working immediately (started: true) -> no extra enter
+  // Started: nothing to report.
   env.hcCalls.length = 0;
-  env.hcHandler = async () => ({
-    code: 0,
-    stdout: JSON.stringify({ started: true, status: "idle", turn: 9 }),
-    stderr: "",
-  });
+  env.hcHandler = async () => ({ code: 0, stdout: JSON.stringify({ started: true, status: "idle", turn: 9 }), stderr: "" });
   const r2 = await dispatchReviewToAgent("t2d", "prompt");
-  assert.equal(r2.retriedEnter, false);
+  assert.equal(r2.notStarted, false);
   assert.equal(env.hcCalls.length, 1);
 
-  // Case 3: Agent already working (started: false, status: working) -> no extra enter
-  env.hcCalls.length = 0;
-  env.hcHandler = async () => ({
-    code: 0,
-    stdout: JSON.stringify({ started: false, status: "working", turn: 9 }),
-    stderr: "",
-  });
-  const r3 = await dispatchReviewToAgent("t2d", "prompt");
-  assert.equal(r3.retriedEnter, false);
-  assert.equal(env.hcCalls.length, 1);
+  // Already working (queued) or a plain shell: nothing to report.
+  env.hcHandler = async () => ({ code: 0, stdout: JSON.stringify({ started: false, status: "working", turn: 9 }), stderr: "" });
+  assert.equal((await dispatchReviewToAgent("t2d", "prompt")).notStarted, false);
+  env.hcHandler = async () => ({ code: 0, stdout: JSON.stringify({ started: null, status: null, turn: 1 }), stderr: "" });
+  assert.equal((await dispatchReviewToAgent("t1", "prompt")).notStarted, false);
+  assert.ok(env.hcCalls.every((c) => c[0] === "send"));
+});
 
-  // Case 4: Plain shell (started: null) -> no extra enter
-  env.hcCalls.length = 0;
-  env.hcHandler = async () => ({
-    code: 0,
-    stdout: JSON.stringify({ started: null, status: null, turn: 1 }),
-    stderr: "",
+test("Submit tells the developer to check the terminal when the agent did not start", async () => {
+  resetTestEnv();
+  const cx = makeCx();
+  const view = new PartialGithubPR();
+  view.init({}, cx);
+  await flush();
+  env.hcHandler = async () => ({ code: 0, stdout: JSON.stringify({ started: false, status: "done", turn: 2 }), stderr: "" });
+  view.reviewInput.set_value("please tidy the logs");
+  view.submitReview("submit", cx);
+  await flush();
+  assert.ok(env.hcCalls.every((c) => c[0] === "send"), "no blind Enter after hc send");
+  assert.equal(view.noticeLevel, "warning");
+  assert.match(view.notice, /press Enter in t2d/);
+});
+
+test("Submit held by hc send while the developer switches repos lands on the original repo", async () => {
+  resetTestEnv();
+  const cx = makeCx();
+  const view = new PartialGithubPR();
+  view.init({}, cx);
+  await flush();
+  const keyA = view.repoKey;
+
+  let release;
+  env.hcHandler = () =>
+    new Promise((r) => {
+      release = () => r({ code: 0, stdout: JSON.stringify({ started: true, status: "idle", turn: 3 }), stderr: "" });
+    });
+  view.reviewInput.set_value("fix the logs");
+  view.submitReview("submit", cx);
+  await flush();
+
+  // hc send is waiting on the developer's draft; they switch to repo B meanwhile.
+  env.cwd = "/repo/repo-b";
+  view.refresh(cx, true);
+  await flush();
+  view.reviewInput.set_value("draft for B");
+  release();
+  await flush();
+
+  assert.equal(view.repoKey, "/repo/repo-b::feat/other");
+  assert.equal(view.review.status, "open", "repo B untouched");
+  assert.equal(view.review.reviews.length, 0);
+  assert.equal(view.reviewInput.value(), "draft for B", "repo B's draft kept");
+  const stored = JSON.parse(storage.get("partial-github-pr.reviews.v1"))[keyA];
+  assert.equal(stored.status, "submitted");
+  assert.equal(stored.reviews[0].summary, "fix the logs");
+});
+
+const AGY_DONE = JSON.stringify({
+  status: "SUCCESS",
+  structured_output: {
+    summary: "Survived the reload.",
+    comments: [{ file: "Assets/Scripts/DoSleep.cs", line: 2, side: "new", severity: "bug", body: "Null check missing." }],
+  },
+});
+
+test("AI review keeps running through a panel reload and the new panel shows the result", async () => {
+  resetTestEnv();
+  const cxA = makeCx();
+  const viewA = new PartialGithubPR();
+  viewA.init({}, cxA);
+  await flush();
+  viewA.runAiReview(cxA);
+  await flush();
+  assert.equal(env.detachedRuns.size, 1);
+
+  // Herdr reloads the mod (file saved) or closes the panel: the old view closes.
+  await viewA.close();
+  const [, runState] = Array.from(env.detachedRuns.entries())[0];
+  assert.equal(runState.killed, false, "closing the view must not kill the background review");
+
+  // The rebuilt panel starts; the old copy's tasks are gone (simulate by a stale lease).
+  const runs = JSON.parse(storage.get("partial-github-pr.ai-runs.v1"));
+  for (const k of Object.keys(runs)) runs[k].heartbeatAt = 0;
+  storage.set("partial-github-pr.ai-runs.v1", JSON.stringify(runs));
+
+  const cxB = makeCx();
+  const viewB = new PartialGithubPR();
+  viewB.init({}, cxB);
+  await flush();
+  assert.ok(viewB.activeAiRun(), "rebuilt panel shows the review as still running");
+
+  runState.stdout = AGY_DONE;
+  runState.exit = "0\n";
+  await flush(80);
+
+  assert.equal(viewB.activeAiRun(), null);
+  assert.equal(viewB.review.reviews[0]?.verdict, "ai_review");
+  assert.equal(viewB.review.reviews[0]?.summary, "Survived the reload.");
+  assert.equal(viewB.review.comments.length, 1);
+  assert.equal(viewB.review.comments[0].code, "added line", "line lookup survives the reload");
+  assert.match(viewB.notice, /AI Review complete/);
+  assert.equal(viewB.hasUnseenAiReview(), true);
+});
+
+test("Cancel kills the background review even after a reload", async () => {
+  resetTestEnv();
+  const cx = makeCx();
+  const view = new PartialGithubPR();
+  view.init({}, cx);
+  await flush();
+  view.runAiReview(cx);
+  await flush();
+  const [, runState] = Array.from(env.detachedRuns.entries())[0];
+  view.cancelAiReview(cx);
+  await flush();
+  assert.equal(runState.killed, true);
+  assert.equal(view.activeAiRun(), null);
+  assert.equal(storage.get("partial-github-pr.ai-runs.v1"), "{}");
+});
+
+test("Claude reviewer runs claude -p with the schema and its result shows in the panel", async () => {
+  resetTestEnv();
+  const cx = makeCx();
+  const view = new PartialGithubPR();
+  view.init({}, cx);
+  await flush();
+  view.setAiProvider("claude", cx);
+  view.setAiModel("opus", cx);
+  view.runAiReview(cx);
+  await flush();
+
+  const [, runState] = Array.from(env.detachedRuns.entries())[0];
+  assert.equal(runState.command, "claude");
+  assert.equal(runState.args[0], "-p");
+  assert.ok(runState.args.some((a) => a.startsWith("--json-schema=")));
+  assert.ok(runState.args.includes("plan"));
+  assert.deepEqual(runState.args.slice(-2), ["--model", "opus"]);
+  assert.ok(runState.args.some((a) => a.startsWith("--disallowedTools=") && a.includes("Bash")));
+  assert.match(view.activeAiRun().targetLabel, /Opus · High/);
+
+  runState.stdout = JSON.stringify({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    result: "{}",
+    structured_output: {
+      summary: "Claude looked at it.",
+      comments: [{ file: "Assets/Scripts/DoSleep.cs", line: 2, side: "new", severity: "warning", body: "Check this." }],
+    },
   });
-  const r4 = await dispatchReviewToAgent("t1", "prompt");
-  assert.equal(r4.retriedEnter, false);
-  assert.equal(env.hcCalls.length, 1);
+  runState.exit = "0\n";
+  await flush(80);
+
+  const rev = view.review.reviews[0];
+  assert.equal(rev?.verdict, "ai_review");
+  assert.equal(rev.provider, "claude");
+  assert.equal(rev.agentName, "Claude");
+  assert.equal(view.review.comments[0].provider, "claude");
+  assert.match(view.notice, /Claude \(opus/i);
+});
+
+test("Claude reviewer error shows the error banner instead of nothing", async () => {
+  resetTestEnv();
+  const cx = makeCx();
+  const view = new PartialGithubPR();
+  view.init({}, cx);
+  await flush();
+  view.setAiProvider("claude", cx);
+  view.runAiReview(cx);
+  await flush();
+  const [, runState] = Array.from(env.detachedRuns.entries())[0];
+  runState.stdout = JSON.stringify({ type: "result", subtype: "error_max_turns", is_error: true, result: "" });
+  runState.exit = "1\n";
+  await flush(80);
+  assert.equal(view.activeAiRun(), null);
+  assert.ok(view.activeAiError(), "error is stored so a rebuilt panel still shows it");
+  assert.match(view.notice, /AI review failed/);
 });
 
 test("AI review failure after context switch still renders error banner with Retry", async () => {

@@ -113,38 +113,76 @@ export function createAiReviewController() {
   return controller;
 }
 
-async function runAgyDetachedUnix({ args, cwd, on, timeoutMinutes, sleep, controller }) {
-  if (controller?.cancelled) throw makeCancelledError();
+// ---- Detached runs ----
+// The review CLI runs detached from Herdr's exec (which caps at 10 minutes and dies with
+// the view). Its folder holds pid, exit, stdout and stderr, so whichever copy of the panel
+// is alive later can poll it, read it, or kill it by folder and pid alone.
 
-  const launch = await exec("/bin/sh", ["-c", DETACHED_LAUNCH_SCRIPT, "_", "agy", ...args], {
+export async function startDetachedRun({ command, args, cwd, on }) {
+  const launch = await exec("/bin/sh", ["-c", DETACHED_LAUNCH_SCRIPT, "_", command, ...args], {
     cwd,
     on,
     timeout: 15_000,
   });
   if (launch.code !== 0) {
-    const detail = (launch.stderr || launch.stdout || `Failed to start agy (exit ${launch.code})`).trim();
+    const detail = (launch.stderr || launch.stdout || `Failed to start ${command} (exit ${launch.code})`).trim();
     throw new Error(detail.slice(0, 260));
   }
-
   const lines = (launch.stdout || "").trim().split("\n").map((s) => s.trim()).filter(Boolean);
   const wrapperPid = lines[0] || "";
   const runDir = lines[1] || "";
   if (!/^\d+$/.test(wrapperPid) || !runDir) {
-    throw new Error("Could not initialize detached agy review runner.");
+    throw new Error(`Could not start the background ${command} review.`);
   }
+  return { runDir, wrapperPid };
+}
+
+/** "running" | "done" (exit file written) | "dead" (process gone without an exit file). */
+export async function pollDetachedRun({ runDir, wrapperPid, on, checkLiveness = false }) {
+  const exitText = await readTextFile(`${runDir}/exit`, { on }).catch(() => null);
+  if (exitText !== null && exitText.trim() !== "") {
+    const exitCode = Number.parseInt(exitText.trim(), 10);
+    return { state: "done", code: Number.isFinite(exitCode) ? exitCode : 1 };
+  }
+  if (!checkLiveness) return { state: "running" };
+  const liveRes = await exec("/bin/sh", ["-c", DETACHED_LIVENESS_SCRIPT, "_", runDir, String(wrapperPid)], {
+    on,
+    timeout: 10_000,
+  }).catch(() => null);
+  const state = (liveRes?.stdout || "").trim();
+  if (state === "dead") return { state: "dead" };
+  return { state: "running" };
+}
+
+/** Reads stdout/stderr and removes the run folder. */
+export async function readDetachedRunOutput({ runDir, on }) {
+  const outRes = await exec("/bin/sh", ["-c", DETACHED_READ_AND_CLEANUP_SCRIPT, "_", runDir], {
+    on,
+    timeout: 15_000,
+  }).catch(() => null);
+  return { stdout: outRes?.stdout || "", stderr: outRes?.stderr || "" };
+}
+
+export async function killDetachedRun({ runDir, wrapperPid, on }) {
+  if (!runDir) return;
+  await exec("/bin/sh", ["-c", DETACHED_KILL_SCRIPT, "_", runDir, String(wrapperPid || "")], {
+    on,
+    timeout: 10_000,
+  }).catch(() => null);
+}
+
+async function runDetachedToCompletion({ command, args, cwd, on, timeoutMinutes, sleep, controller }) {
+  if (controller?.cancelled) throw makeCancelledError();
+  const { runDir, wrapperPid } = await startDetachedRun({ command, args, cwd, on });
 
   let cleanedUp = false;
   let cleanupPromise = null;
   const killAndCleanup = () => {
     if (cleanedUp) return cleanupPromise || Promise.resolve();
     cleanedUp = true;
-    cleanupPromise = exec("/bin/sh", ["-c", DETACHED_KILL_SCRIPT, "_", runDir, wrapperPid], {
-      on,
-      timeout: 10_000,
-    }).catch(() => null);
+    cleanupPromise = killDetachedRun({ runDir, wrapperPid, on });
     return cleanupPromise;
   };
-
   controller?.onCancel(killAndCleanup);
   if (controller?.cancelled) {
     await killAndCleanup();
@@ -153,62 +191,48 @@ async function runAgyDetachedUnix({ args, cwd, on, timeoutMinutes, sleep, contro
 
   const timeoutMs = timeoutMinutes > 0 ? timeoutMinutes * 60_000 : 0;
   const startedAt = Date.now();
-  let tick = 0;
-
-  for (;;) {
+  for (let tick = 0; ; tick++) {
     if (controller?.cancelled) {
       await killAndCleanup();
       throw makeCancelledError();
     }
-
-    const exitText = await readTextFile(`${runDir}/exit`, { on }).catch(() => null);
-    if (exitText !== null && exitText.trim() !== "") {
-      const exitCode = Number.parseInt(exitText.trim(), 10);
+    const poll = await pollDetachedRun({
+      runDir,
+      wrapperPid,
+      on,
+      checkLiveness: tick > 0 && tick % DETACHED_LIVENESS_EVERY_TICKS === 0,
+    });
+    if (poll.state === "done") {
       cleanedUp = true;
-      const outRes = await exec("/bin/sh", ["-c", DETACHED_READ_AND_CLEANUP_SCRIPT, "_", runDir], {
-        on,
-        timeout: 15_000,
-      }).catch(() => ({ code: 1, stdout: "", stderr: "" }));
-      return {
-        code: Number.isFinite(exitCode) ? exitCode : 1,
-        stdout: outRes?.stdout || "",
-        stderr: outRes?.stderr || "",
-      };
+      const out = await readDetachedRunOutput({ runDir, on });
+      return { code: poll.code, ...out };
     }
-
+    if (poll.state === "dead") {
+      cleanedUp = true;
+      const out = await readDetachedRunOutput({ runDir, on });
+      throw new Error(deadRunMessage(command, out.stderr));
+    }
     if (timeoutMs > 0 && Date.now() - startedAt >= timeoutMs) {
       await killAndCleanup();
-      throw new Error(
-        `agy review timed out after ${timeoutMinutes}m. Increase Timeout in agy Review settings (or set No limit) if needed.`
-      );
+      throw new Error(timeoutMessage(command, timeoutMinutes));
     }
-
-    if (tick > 0 && tick % DETACHED_LIVENESS_EVERY_TICKS === 0) {
-      const liveRes = await exec("/bin/sh", ["-c", DETACHED_LIVENESS_SCRIPT, "_", runDir, wrapperPid], {
-        on,
-        timeout: 10_000,
-      }).catch(() => null);
-      const state = (liveRes?.stdout || "").trim();
-      if (state === "dead") {
-        cleanedUp = true;
-        const outRes = await exec("/bin/sh", ["-c", DETACHED_READ_AND_CLEANUP_SCRIPT, "_", runDir], {
-          on,
-          timeout: 10_000,
-        }).catch(() => null);
-        const stderr = (outRes?.stderr || "").trim();
-        throw new Error(
-          stderr
-            ? `agy review stopped unexpectedly: ${stderr.split("\n").slice(-2).join(" · ").slice(0, 220)}`
-            : "agy review process exited unexpectedly before producing output."
-        );
-      }
-      if (state === "done") continue;
-    }
-
-    tick++;
     await sleep(DETACHED_POLL_INTERVAL_MS);
   }
 }
+
+export function deadRunMessage(command, stderr) {
+  const tail = String(stderr || "").trim();
+  return tail
+    ? `${command} review stopped unexpectedly: ${tail.split("\n").slice(-2).join(" · ").slice(0, 220)}`
+    : `${command} review process exited unexpectedly before producing output.`;
+}
+
+export function timeoutMessage(command, timeoutMinutes) {
+  return `${command} review timed out after ${timeoutMinutes}m. Increase Timeout in the AI Review settings (or set No limit) if needed.`;
+}
+
+export const DETACHED_POLL_MS = DETACHED_POLL_INTERVAL_MS;
+export const DETACHED_LIVENESS_TICKS = DETACHED_LIVENESS_EVERY_TICKS;
 
 export const FALLBACK_AGY_MODELS = [
   { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
@@ -402,6 +426,100 @@ export function resolveAgySelection(modelValue, requestedEffort, models = FALLBA
   };
 }
 
+// ---- Claude CLI reviewer ----
+// Aliases always point at the latest model of each family; any full model id also works.
+export const CLAUDE_MODELS = [
+  { key: "fable", label: "Fable" },
+  { key: "opus", label: "Opus" },
+  { key: "sonnet", label: "Sonnet" },
+  { key: "haiku", label: "Haiku" },
+];
+
+export function resolveClaudeSelection(modelValue, requestedEffort) {
+  const effortArg = requestedEffort === "xhigh" ? "xhigh" : "high";
+  const effortText = effortArg === "xhigh" ? "XHigh" : "High";
+  const rawModel = typeof modelValue === "string" ? modelValue.trim() : "";
+  const base = { provider: "claude", effortArg, supportsXHigh: true, isCustom: false };
+  if (!rawModel || rawModel.startsWith("-") || /\s/.test(rawModel)) {
+    return {
+      ...base,
+      familyKey: "",
+      modelArg: null,
+      shortLabel: "Claude",
+      displayName: "Claude CLI default model",
+      buttonLabel: `Claude · ${effortText}`,
+    };
+  }
+  const known = CLAUDE_MODELS.find((m) => m.key === rawModel.toLowerCase());
+  if (known) {
+    return {
+      ...base,
+      familyKey: known.key,
+      modelArg: known.key,
+      shortLabel: known.label,
+      displayName: `Claude ${known.label} (latest)`,
+      buttonLabel: `${known.label} · ${effortText}`,
+    };
+  }
+  const compact = rawModel.length > 14 ? `${rawModel.slice(0, 13)}…` : rawModel;
+  return {
+    ...base,
+    familyKey: "__custom__",
+    modelArg: rawModel,
+    shortLabel: compact,
+    displayName: rawModel,
+    buttonLabel: `${compact} · ${effortText}`,
+    isCustom: true,
+  };
+}
+
+export function reviewerName(provider) {
+  return provider === "claude" ? "Claude" : "agy";
+}
+
+/** The selection for the configured reviewer: { provider, modelArg, effortArg, buttonLabel, ... }. */
+export function resolveReviewerSelection(config, agyModels = FALLBACK_AGY_MODELS) {
+  const provider = config?.provider === "claude" ? "claude" : "agy";
+  if (provider === "claude") return resolveClaudeSelection(config?.claudeModel || "", config?.effort);
+  return { provider, ...resolveAgySelection(config?.model || "", config?.effort, agyModels) };
+}
+
+/** The headless CLI call for one review; the prompt goes in as an argument, never a shell string. */
+export function buildReviewerCommand(provider, { prompt, effort, model }) {
+  if (provider === "claude") {
+    const args = [
+      "-p",
+      prompt,
+      "--output-format",
+      "json",
+      `--json-schema=${REVIEW_JSON_SCHEMA}`,
+      "--permission-mode",
+      "plan",
+      "--no-session-persistence",
+      "--effort",
+      effort,
+      // Read-only review: deny every tool that runs commands or changes files.
+      "--disallowedTools=Bash,Edit,Write,MultiEdit,NotebookEdit",
+    ];
+    if (model) args.push("--model", model);
+    return { command: "claude", args };
+  }
+  const args = [
+    "-p",
+    prompt,
+    "--mode",
+    "plan",
+    "--effort",
+    effort,
+    "--output-format",
+    "json",
+    "--json-schema",
+    REVIEW_JSON_SCHEMA,
+  ];
+  if (model) args.push("--model", model);
+  return { command: "agy", args };
+}
+
 export async function fetchAgyModels(on) {
   const res = await exec("agy", ["models"], { on });
   if (res.code !== 0) {
@@ -572,7 +690,7 @@ export function buildAgyReviewPrompt({
     `Review scope: ${targetFiles.length} file${targetFiles.length === 1 ? "" : "s"}${
       isFiltered ? " (filtered by the user — review only these listed files)" : ""
     }.`,
-    `CRITICAL EXECUTION RULES: You are running in a headless read-only session. Do NOT run any shell, terminal, or Bash commands (such as git, rg, grep, ls, node, or tests) — shell commands are blocked in this environment and attempting to run one will immediately abort the review. Use ONLY the annotated diff below and read-only file-reading tools (e.g. read_file) when you need surrounding context or callers. Do not modify any files.`,
+    `CRITICAL EXECUTION RULES: You are running in a headless read-only session. Do NOT run any shell, terminal, or Bash commands (such as git, rg, grep, ls, node, or tests) — shell commands are blocked in this environment and attempting to run one will immediately abort the review. Use ONLY the annotated diff below and read-only file tools (such as read_file, Read, Grep or Glob) when you need surrounding context or callers. Do not modify any files.`,
   ];
 
   const userInstr = (globalInstruction || "").trim().slice(0, MAX_INSTRUCTION_CHARS);
@@ -722,7 +840,15 @@ export function parseAgyReviewOutput(stdout, targetFiles, lineLookup, effort) {
       outer.structured_output &&
       typeof outer.structured_output === "object" &&
       isReviewPayload(outer.structured_output);
-    const hasResponseText = typeof outer.response === "string" && outer.response.trim().length > 0;
+    const hasResponseText =
+      (typeof outer.response === "string" && outer.response.trim().length > 0) ||
+      (typeof outer.result === "string" && outer.result.trim().length > 0 && outer.is_error !== true);
+    // Claude CLI: { type: "result", subtype: "success" | "error_*", is_error, result, structured_output }
+    if (!hasStructured && (outer.is_error === true || /^error/.test(String(outer.subtype || "")))) {
+      const reason =
+        (typeof outer.result === "string" && outer.result.trim()) || outer.subtype || "unknown error";
+      throw new Error(`Claude review failed (${String(reason).slice(0, 200)}).`);
+    }
     if (outer.status && outer.status !== "SUCCESS" && !hasStructured) {
       const reason = outer.error || outer.message || outer.status;
       throw new Error(`agy review failed (${reason}).`);
@@ -820,38 +946,40 @@ export function parseAgyReviewOutput(stdout, targetFiles, lineLookup, effort) {
   return { summary, comments };
 }
 
-export async function runAgyReview({
-  repo,
-  targetFiles,
-  isFiltered,
-  config,
-  repoInstruction,
-  models,
-  on,
-  sleep,
-  controller,
-}) {
+function serializeLookup(lineLookup) {
+  const out = [];
+  for (const [key, v] of lineLookup) {
+    out.push([key, v.kind, String(v.code ?? "").slice(0, 240), v.line ?? null, v.oldLine ?? null]);
+  }
+  return out;
+}
+
+export function deserializeLookup(entries) {
+  const map = new Map();
+  for (const e of Array.isArray(entries) ? entries : []) {
+    if (!Array.isArray(e) || typeof e[0] !== "string") continue;
+    map.set(e[0], { kind: e[1], code: e[2], line: e[3], oldLine: e[4] });
+  }
+  return map;
+}
+
+/**
+ * Builds everything one review needs before it starts: the CLI call, plus what
+ * finishing it needs later (file paths, line lookup) in a form that can be stored.
+ */
+export async function prepareAiReview({ repo, targetFiles, isFiltered, config, repoInstruction, models, on }) {
   if (!repo?.root) throw new Error("No git repository loaded.");
   if (!targetFiles?.length) throw new Error("No files to review.");
-  if (controller?.cancelled) throw makeCancelledError();
 
-  const resolved = resolveAgySelection(config?.model || "", config?.effort || "high", models);
+  const resolved = resolveReviewerSelection(config, models);
+  const provider = resolved.provider;
   const effort = resolved.effortArg;
   const model = resolved.modelArg || "";
-  const timeoutMinutes = sanitizeAiTimeoutMinutes(
-    config?.timeoutMinutes,
-    DEFAULT_AI_TIMEOUT_MINUTES
-  );
-
+  const timeoutMinutes = sanitizeAiTimeoutMinutes(config?.timeoutMinutes, DEFAULT_AI_TIMEOUT_MINUTES);
   const effectiveRepoInstruction =
-    repoInstruction !== undefined
-      ? repoInstruction
-      : await loadRepoReviewInstruction(repo.root, on);
-  if (controller?.cancelled) throw makeCancelledError();
+    repoInstruction !== undefined ? repoInstruction : await loadRepoReviewInstruction(repo.root, on);
 
   const { diffText, truncated, lineLookup } = await collectDiffContext(repo, targetFiles, on);
-  if (controller?.cancelled) throw makeCancelledError();
-
   const prompt = buildAgyReviewPrompt({
     repo,
     targetFiles,
@@ -861,59 +989,77 @@ export async function runAgyReview({
     diffText,
     truncated,
   });
+  const { command, args } = buildReviewerCommand(provider, { prompt, effort, model });
 
-  const args = [
-    "-p",
-    prompt,
-    "--mode",
-    "plan",
-    "--effort",
+  return {
+    provider,
+    command,
+    args,
+    cwd: repo.root,
     effort,
-    "--output-format",
-    "json",
-    "--json-schema",
-    REVIEW_JSON_SCHEMA,
-  ];
-  if (model) {
-    args.push("--model", model);
+    model: model || null,
+    modelLabel: resolved.shortLabel,
+    targetLabel: resolved.buttonLabel,
+    timeoutMinutes,
+    usedRepoInstruction: Boolean(effectiveRepoInstruction),
+    fileCount: targetFiles.length,
+    targetPaths: targetFiles.map((f) => f.path),
+    lookup: serializeLookup(lineLookup),
+  };
+}
+
+/** Turns a finished CLI run into { summary, comments, ... } or throws a readable error. */
+export function finishAiReview(res, meta) {
+  const name = reviewerName(meta.provider);
+  if (res.code !== 0) {
+    // Claude prints its error as JSON on stdout with a nonzero exit.
+    const parsedErr = tryParseJson(res.stdout);
+    if (parsedErr && typeof parsedErr === "object" && typeof parsedErr.result === "string" && parsedErr.result.trim()) {
+      throw new Error(`${name} review failed: ${parsedErr.result.trim().slice(0, 240)}`);
+    }
+    const detail = (res.stderr || res.stdout || `${meta.command || name} exited with code ${res.code}`).trim();
+    throw new Error(detail.split("\n").slice(-3).join(" · ").slice(0, 260));
   }
+  const targetFiles = (meta.targetPaths || []).map((path) => ({ path }));
+  const lineLookup = deserializeLookup(meta.lookup);
+  const parsed = parseAgyReviewOutput(res.stdout, targetFiles, lineLookup, meta.effort);
+  return {
+    ...parsed,
+    provider: meta.provider,
+    effort: meta.effort,
+    model: meta.model || null,
+    modelLabel: meta.modelLabel,
+    timeoutMinutes: meta.timeoutMinutes,
+    usedRepoInstruction: Boolean(meta.usedRepoInstruction),
+    fileCount: meta.fileCount,
+  };
+}
+
+/** Runs a whole review in one call (used on Windows, where detached runs aren't available, and by tools). */
+export async function runAgyReview({ repo, targetFiles, isFiltered, config, repoInstruction, models, on, sleep, controller }) {
+  if (controller?.cancelled) throw makeCancelledError();
+  const meta = await prepareAiReview({ repo, targetFiles, isFiltered, config, repoInstruction, models, on });
+  if (controller?.cancelled) throw makeCancelledError();
 
   const isWindows = herdrWindow()?.platform === "windows";
   let res;
   if (!isWindows && typeof sleep === "function") {
-    res = await runAgyDetachedUnix({
-      args,
-      cwd: repo.root,
+    res = await runDetachedToCompletion({
+      command: meta.command,
+      args: meta.args,
+      cwd: meta.cwd,
       on,
-      timeoutMinutes,
+      timeoutMinutes: meta.timeoutMinutes,
       sleep,
       controller,
     });
   } else {
     const fallbackTimeoutMs =
-      timeoutMinutes > 0
-        ? Math.min(timeoutMinutes * 60_000, HERDR_EXEC_MAX_TIMEOUT_MS)
+      meta.timeoutMinutes > 0
+        ? Math.min(meta.timeoutMinutes * 60_000, HERDR_EXEC_MAX_TIMEOUT_MS)
         : HERDR_EXEC_MAX_TIMEOUT_MS;
-    res = await exec("agy", args, {
-      cwd: repo.root,
-      on,
-      timeout: fallbackTimeoutMs,
-    });
+    res = await exec(meta.command, meta.args, { cwd: meta.cwd, on, timeout: fallbackTimeoutMs });
   }
   if (controller?.cancelled) throw makeCancelledError();
-  if (res.code !== 0) {
-    const detail = (res.stderr || res.stdout || `agy exited with code ${res.code}`).trim();
-    throw new Error(detail.split("\n").slice(-3).join(" · ").slice(0, 260));
-  }
-
-  const parsed = parseAgyReviewOutput(res.stdout, targetFiles, lineLookup, effort);
-  return {
-    ...parsed,
-    effort,
-    model: model || null,
-    modelLabel: resolved.shortLabel,
-    timeoutMinutes,
-    usedRepoInstruction: Boolean(effectiveRepoInstruction),
-    fileCount: targetFiles.length,
-  };
+  return finishAiReview(res, meta);
 }

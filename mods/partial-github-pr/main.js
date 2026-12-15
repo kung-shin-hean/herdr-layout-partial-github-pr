@@ -45,6 +45,16 @@ import {
   saveHideIgnored,
   loadMdPreviewMode,
   saveMdPreviewMode,
+  loadAiRun,
+  loadAiRuns,
+  saveAiRun,
+  updateAiRun,
+  takeAiRun,
+  saveAiLookup,
+  loadAiLookup,
+  loadAiError,
+  saveAiError,
+  clearAiError,
 } from "./state.js";
 import {
   resolveTarget,
@@ -54,13 +64,29 @@ import {
 } from "./agent.js";
 import {
   FALLBACK_AGY_MODELS,
+  CLAUDE_MODELS,
   groupAgyModels,
-  resolveAgySelection,
+  resolveReviewerSelection,
+  reviewerName,
   fetchAgyModels,
   loadRepoReviewInstruction,
   createAiReviewController,
   runAgyReview,
+  prepareAiReview,
+  finishAiReview,
+  startDetachedRun,
+  pollDetachedRun,
+  readDetachedRunOutput,
+  killDetachedRun,
+  deadRunMessage,
+  timeoutMessage,
+  DETACHED_POLL_MS,
+  DETACHED_LIVENESS_TICKS,
 } from "./ai-review.js";
+
+// A copy of the panel that has not touched a run for this long has stopped
+// (reloaded, closed), and another copy may take the run over.
+const AI_RUN_LEASE_MS = 6000;
 
 function hex6(color, fallback = "#888888") {
   if (typeof color !== "string" || !color.startsWith("#")) return fallback;
@@ -198,8 +224,9 @@ export default class PartialGithubPR extends View {
     this.aiModels = loadCachedAgyModels() || FALLBACK_AGY_MODELS;
     this.aiModelsLoading = false;
     this.aiModelsFetched = false;
-    this.aiRuns = new Map();
-    this.aiErrors = new Map();
+    this.aiRuns = new Map(); // repoKey -> run still starting in this view (not yet stored)
+    this.aiWatchers = new Set(); // repoKeys whose stored run this view is polling
+    this.instanceId = Math.random().toString(36).slice(2, 10);
     this.aiRunSeq = 0;
     this.aiBannerExpanded = true;
     this.aiBannerCopiedId = null;
@@ -301,7 +328,7 @@ export default class PartialGithubPR extends View {
     this.inlineText = "";
 
     this.aiInstructionInput = TextareaState.new({
-      placeholder: "Custom review instructions for agy…",
+      placeholder: "Custom review instructions for the AI reviewer…",
       rows: 3,
     });
     this.aiInstructionInput.set_auto_grow(3, 6);
@@ -326,11 +353,14 @@ export default class PartialGithubPR extends View {
     this.aiModelInput = InputState.new({
       placeholder: "Or type custom model ID…",
     });
-    this.aiModelInput.set_value(this.aiConfig.model || "");
+    this.aiModelInput.set_value(
+      (this.aiConfig.provider === "claude" ? this.aiConfig.claudeModel : this.aiConfig.model) || ""
+    );
     this.aiModelInput.on("change", (_e, cx) => {
+      const field = this.aiConfig.provider === "claude" ? "claudeModel" : "model";
       this.aiConfig = {
         ...this.aiConfig,
-        model: this.aiModelInput.value(),
+        [field]: this.aiModelInput.value(),
       };
       saveAiConfig(this.aiConfig);
       cx.notify();
@@ -396,14 +426,17 @@ export default class PartialGithubPR extends View {
 
     this.startTimer(cx);
     this.refresh(cx, true);
+    // Reviews started before a reload (or by another copy of this panel) keep running.
+    this.resumeAiRuns(cx);
   }
 
   activeAiRun() {
-    return this.repoKey ? this.aiRuns.get(this.repoKey) ?? null : null;
+    if (!this.repoKey) return null;
+    return loadAiRun(this.repoKey) ?? this.aiRuns.get(this.repoKey) ?? null;
   }
 
   activeAiError() {
-    return this.repoKey ? this.aiErrors.get(this.repoKey) ?? null : null;
+    return loadAiError(this.repoKey);
   }
 
   latestAiReview() {
@@ -446,7 +479,7 @@ export default class PartialGithubPR extends View {
   }
 
   dismissAiReviewBanner(cx) {
-    if (this.repoKey) this.aiErrors.delete(this.repoKey);
+    clearAiError(this.repoKey);
     const latest = this.latestAiReview();
     if (latest && this.review.dismissedAiReviewId !== latest.id) {
       this.review = { ...this.review, dismissedAiReviewId: latest.id };
@@ -471,6 +504,8 @@ export default class PartialGithubPR extends View {
   async close() {
     this.cancelWatches(this.context);
     this.pollTask?.cancel?.();
+    // Stored (detached) reviews keep running: the next copy of this panel picks them up.
+    // Only reviews still starting here, or running in-process on Windows, end with the view.
     const pending = Array.from(this.aiRuns.values());
     this.aiRuns.clear();
     if (pending.length > 0) {
@@ -488,6 +523,7 @@ export default class PartialGithubPR extends View {
       }
       this.tickAgentReaction(cx);
       this.refreshIfDue(cx);
+      this.resumeAiRuns(cx);
       if (this.activeAiRun()) cx.notify();
     });
   }
@@ -898,6 +934,22 @@ export default class PartialGithubPR extends View {
     cx.notify();
   }
 
+  /**
+   * Applies fn(review) to one repo's review: the live one while it is still shown,
+   * otherwise the stored one (the developer may switch repos while hc send waits).
+   * Returns whether that repo is still shown.
+   */
+  updateReviewFor(key, fn) {
+    const viewing = Boolean(key) && this.repoKey === key;
+    if (viewing) {
+      this.review = fn(this.review);
+      this.persistReview();
+    } else if (key) {
+      saveReview(key, fn(loadReview(key)));
+    }
+    return viewing;
+  }
+
   persistReview() {
     if (!this.repoKey) return;
     saveReview(this.repoKey, this.review);
@@ -1024,6 +1076,29 @@ export default class PartialGithubPR extends View {
     });
   }
 
+  /**
+   * Sends through hc and keeps the developer informed: hc holds the text while they
+   * have an unsent draft in that terminal and delivers it right after their Enter.
+   */
+  async sendToAgent(target, prompt, cx) {
+    const sendId = (this.sendSeq = (this.sendSeq || 0) + 1);
+    cx.timer.after(5000, (cx) => {
+      if (this.sending && this.sendSeq === sendId) {
+        this.notice = `Waiting for your unsent text in ${target.name} (${target.address}) — the review goes in right after you send or clear it.`;
+        this.noticeLevel = "warning";
+        cx.notify();
+      }
+    });
+    return dispatchReviewToAgent(target.address, prompt);
+  }
+
+  /** Adds a hint when the agent did not start on what was sent. */
+  noteIfNotStarted(res, target) {
+    if (!res?.notStarted) return;
+    this.notice = `${this.notice ? `${this.notice} ` : ""}${target.name} did not start on it — if the text is still in its input, press Enter in ${target.address}.`;
+    this.noticeLevel = "warning";
+  }
+
   resolveConflictsWithAgent(cx) {
     if (checking() || this.sending || !this.repo || this.repo.error) return;
     const { target } = resolveTarget(this.selectedTarget);
@@ -1046,9 +1121,10 @@ export default class PartialGithubPR extends View {
 
     cx.spawn(async (cx) => {
       try {
-        await dispatchReviewToAgent(target.address, prompt);
+        const sendRes = await this.sendToAgent(target, prompt, cx);
         this.notice = `Sent merge conflict resolution request to ${target.name} (${target.address}).`;
         this.noticeLevel = "info";
+        this.noteIfNotStarted(sendRes, target);
         notify({
           title: "Conflict resolution sent",
           body: `Asked ${target.name} to resolve ${conflicts.length || "merge"} conflict${conflicts.length === 1 ? "" : "s"}.`,
@@ -1181,7 +1257,7 @@ export default class PartialGithubPR extends View {
       modeOverride: this.review.modeOverride,
     };
     if (this.repoKey) {
-      this.aiErrors.delete(this.repoKey);
+      clearAiError(this.repoKey);
       this.reviewDrafts.delete(this.repoKey);
     }
     this.commentedOnly = false;
@@ -1202,9 +1278,20 @@ export default class PartialGithubPR extends View {
     cx.notify();
   }
 
+  setAiProvider(provider, cx) {
+    const next = provider === "claude" ? "claude" : "agy";
+    if (this.aiConfig.provider === next) return;
+    this.aiConfig = { ...this.aiConfig, provider: next };
+    this.aiModelInput.set_value((next === "claude" ? this.aiConfig.claudeModel : this.aiConfig.model) || "");
+    saveAiConfig(this.aiConfig);
+    if (next === "agy" && !this.aiModelsFetched) this.refreshAiModels(cx, false);
+    cx.notify();
+  }
+
   setAiModel(modelKey, cx) {
     const next = typeof modelKey === "string" ? modelKey.trim() : "";
-    this.aiConfig = { ...this.aiConfig, model: next };
+    const field = this.aiConfig.provider === "claude" ? "claudeModel" : "model";
+    this.aiConfig = { ...this.aiConfig, [field]: next };
     this.aiModelInput.set_value(next);
     saveAiConfig(this.aiConfig);
     cx.notify();
@@ -1248,19 +1335,23 @@ export default class PartialGithubPR extends View {
   }
 
   cancelAiReview(cx) {
-    const active = this.activeAiRun();
-    if (!active) return;
-    this.aiRuns.delete(this.repoKey);
+    const key = this.repoKey;
+    if (!key) return;
+    const starting = this.aiRuns.get(key);
+    const stored = loadAiRun(key);
+    if (!starting && !stored) return;
+    this.aiRuns.delete(key);
+    if (stored) takeAiRun(key, stored.runId);
     this.syncCurrentBadge();
     this.notice = "AI review cancelled.";
     this.noticeLevel = "info";
     cx.notify();
-    if (active.controller) {
-      cx.spawn(async () => {
-        await active.controller.cancel();
-      });
-    }
+    cx.spawn(async () => {
+      if (starting?.controller) await starting.controller.cancel();
+      if (stored) await killDetachedRun(stored);
+    });
   }
+
 
   runAiReview(cx) {
     if (this.activeAiRun() || checking()) return;
@@ -1289,7 +1380,7 @@ export default class PartialGithubPR extends View {
 
     const context = this.context;
     const repoSnapshot = this.repo;
-    const repoKeySnapshot =
+    const key =
       this.repoKey || reviewKey(repoSnapshot.root, repoSnapshot.branch, repoSnapshot.isDetached);
     const typedTimeout = (this.aiTimeoutInput.value() || "").trim();
     const timeoutMinutes = /^\d+$/.test(typedTimeout)
@@ -1300,24 +1391,32 @@ export default class PartialGithubPR extends View {
       saveAiConfig(this.aiConfig);
     }
     const configSnapshot = {
+      provider: this.aiConfig.provider === "claude" ? "claude" : "agy",
       effort: this.aiConfig.effort === "xhigh" ? "xhigh" : "high",
-      model: (this.aiModelInput.value() || "").trim(),
+      model: this.aiConfig.model || "",
+      claudeModel: this.aiConfig.claudeModel || "",
       instruction: this.aiInstructionInput.value(),
       timeoutMinutes,
     };
-    const resolved = resolveAgySelection(configSnapshot.model, configSnapshot.effort, this.aiModels);
-    const runId = ++this.aiRunSeq;
+    if (configSnapshot.provider === "claude") {
+      configSnapshot.claudeModel = (this.aiModelInput.value() || "").trim();
+    } else {
+      configSnapshot.model = (this.aiModelInput.value() || "").trim();
+    }
+    const resolved = resolveReviewerSelection(configSnapshot, this.aiModels);
+    const name = reviewerName(resolved.provider);
+    const runId = `${Date.now().toString(36)}-${++this.aiRunSeq}-${this.instanceId}`;
     const controller = createAiReviewController();
-    const runTargetLabel = resolved.modelArg
-      ? `${resolved.shortLabel} · ${resolved.effortArg}`
-      : resolved.effortArg;
+    const startedAt = Date.now();
 
-    this.aiErrors.delete(repoKeySnapshot);
-    this.aiRuns.set(repoKeySnapshot, {
+    clearAiError(key);
+    // Until the process has started, the run lives only in this view.
+    this.aiRuns.set(key, {
       runId,
       controller,
-      startedAt: Date.now(),
-      targetLabel: runTargetLabel,
+      startedAt,
+      provider: resolved.provider,
+      targetLabel: resolved.buttonLabel,
       fileCount: targetFiles.length,
       isFiltered,
     });
@@ -1325,17 +1424,39 @@ export default class PartialGithubPR extends View {
     this.basePickerOpen = false;
     this.targetPickerOpen = false;
     const timeoutHint = timeoutMinutes > 0 ? `${timeoutMinutes}m timeout` : "no timeout";
-    this.notice = `Running agy review (${runTargetLabel} · ${timeoutHint}) on ${targetFiles.length} file${
+    this.notice = `Running ${name} review (${resolved.buttonLabel} · ${timeoutHint}) on ${targetFiles.length} file${
       targetFiles.length === 1 ? "" : "s"
     }${isFiltered ? " (filtered)" : ""}…`;
     this.noticeLevel = "info";
     this.syncCurrentBadge();
     cx.notify();
 
+    const stillStarting = () => !controller.cancelled && this.aiRuns.get(key)?.runId === runId;
+
     cx.spawn(async (cx) => {
       try {
         const repoInstruction = await loadRepoReviewInstruction(repoSnapshot.root, context?.on);
-        const result = await runAgyReview({
+        if (!stillStarting()) return;
+
+        if (window()?.platform === "windows") {
+          // No detached runs on Windows: the review lives and dies with this view.
+          const result = await runAgyReview({
+            repo: repoSnapshot,
+            targetFiles,
+            isFiltered,
+            config: configSnapshot,
+            repoInstruction,
+            models: this.aiModels,
+            on: context?.on,
+            controller,
+          });
+          if (!stillStarting()) return;
+          this.aiRuns.delete(key);
+          this.applyAiResult(key, { repoName: repoSnapshot.repoName }, result);
+          return;
+        }
+
+        const meta = await prepareAiReview({
           repo: repoSnapshot,
           targetFiles,
           isFiltered,
@@ -1343,113 +1464,205 @@ export default class PartialGithubPR extends View {
           repoInstruction,
           models: this.aiModels,
           on: context?.on,
-          sleep: (ms) => cx.sleep(ms),
-          controller,
         });
-
-        if (this.aiRuns.get(repoKeySnapshot)?.runId !== runId) {
+        if (!stillStarting()) return;
+        const on = context?.on ?? null;
+        const { runDir, wrapperPid } = await startDetachedRun({
+          command: meta.command,
+          args: meta.args,
+          cwd: meta.cwd,
+          on,
+        });
+        if (!stillStarting()) {
+          await killDetachedRun({ runDir, wrapperPid, on });
           return;
         }
-
-        const isViewingSameRepo =
-          this.repoKey === repoKeySnapshot && Boolean(this.repo && !this.repo.error);
-        const baseReview = isViewingSameRepo ? this.review : loadReview(repoKeySnapshot);
-
-        const aiReviewId = `ai-rev-${Date.now()}`;
-        const taggedComments = result.comments.map((c) => ({ ...c, aiReviewId }));
-
-        // Replace previous pending AI comments while keeping human comments and sent/resolved history
-        const keptComments = baseReview.comments.filter(
-          (c) => !(c.source === "ai" && c.status === "pending")
-        );
-        const nextComments = [...keptComments, ...taggedComments];
-
-        const aiReviewEntry = {
-          id: aiReviewId,
-          verdict: "ai_review",
-          summary: result.summary,
-          commentCount: taggedComments.length,
-          effort: result.effort,
-          model: result.model,
-          modelLabel: result.modelLabel,
-          usedRepoInstruction: result.usedRepoInstruction,
-          fileCount: result.fileCount,
-          agentAddress: null,
-          agentName: "agy",
-          createdAt: Date.now(),
-        };
-
-        const nextReview = {
-          ...baseReview,
-          comments: nextComments,
-          reviews: [aiReviewEntry, ...baseReview.reviews],
-          dismissedAiReviewId: null,
-        };
-
-        const countText =
-          taggedComments.length > 0
-            ? `${taggedComments.length} inline comment${taggedComments.length === 1 ? "" : "s"} queued`
-            : "no inline issues found";
-        const modelInfo = result.model ? `${result.modelLabel || result.model} · ` : "";
-        const body = `agy (${modelInfo}${result.effort}${
-          result.usedRepoInstruction ? " + REVIEW.md" : ""
-        }): ${countText}.`;
-
-        if (this.aiRuns.get(repoKeySnapshot)?.runId === runId) {
-          this.aiRuns.delete(repoKeySnapshot);
-        }
-
-        if (isViewingSameRepo) {
-          this.repoReviewInstruction = repoInstruction;
-          this.review = nextReview;
-          this.aiBannerExpanded = true;
-          this.persistReview();
-          this.notice = `AI Review complete · ${body}`;
-          this.noticeLevel = "success";
-        } else {
-          saveReview(repoKeySnapshot, nextReview);
-        }
-
-        notify({
-          title: isViewingSameRepo
-            ? "AI Review complete"
-            : `AI Review complete (${repoSnapshot.repoName || "PR"})`,
-          body,
-          level: "success",
+        const { lookup, args: _args, ...stored } = meta;
+        // The line lookup only enriches comments with code snippets; losing it is harmless.
+        saveAiLookup(runId, lookup);
+        const saved = saveAiRun(key, {
+          ...stored,
+          runId,
+          runDir,
+          wrapperPid,
+          on,
+          startedAt,
+          isFiltered,
+          repoName: repoSnapshot.repoName || null,
+          ownerId: this.instanceId,
+          heartbeatAt: Date.now(),
         });
+        if (!saved) {
+          // Untracked, nobody could ever read its result: stop it and say why.
+          await killDetachedRun({ runDir, wrapperPid, on });
+          throw new Error("Could not record the review in Herdr's storage (is it full?). Nothing is running.");
+        }
+        this.aiRuns.delete(key);
+        this.watchAiRun(key, cx);
       } catch (err) {
-        if (err?.cancelled || this.aiRuns.get(repoKeySnapshot)?.runId !== runId) return;
-        const msg = err instanceof Error ? err.message : String(err);
-        if (this.aiRuns.get(repoKeySnapshot)?.runId === runId) {
-          this.aiRuns.delete(repoKeySnapshot);
-        }
-        this.aiErrors.set(repoKeySnapshot, {
-          message: msg,
-          failedAt: Date.now(),
-        });
-        const isViewingSameRepo =
-          this.repoKey === repoKeySnapshot && Boolean(this.repo && !this.repo.error);
-        if (isViewingSameRepo) {
-          this.notice = `AI review failed: ${msg}`;
-          this.noticeLevel = "error";
-          this.syncCurrentBadge();
-        }
-        notify({
-          title: isViewingSameRepo
-            ? "AI Review failed"
-            : `AI Review failed (${repoSnapshot.repoName || "PR"})`,
-          body: msg,
-          level: "error",
-        });
+        if (err?.cancelled || this.aiRuns.get(key)?.runId !== runId) return;
+        this.aiRuns.delete(key);
+        this.failAiRun(key, { provider: resolved.provider, repoName: repoSnapshot.repoName }, err);
       } finally {
-        if (this.aiRuns.get(repoKeySnapshot)?.runId === runId) {
-          this.aiRuns.delete(repoKeySnapshot);
-        }
-        if (this.repoKey === repoKeySnapshot) {
-          this.syncCurrentBadge();
-        }
+        if (this.repoKey === key) this.syncCurrentBadge();
         cx.notify();
       }
+    });
+  }
+
+  /** Picks up every stored run that no loop in this view is watching yet. */
+  resumeAiRuns(cx) {
+    if (checking()) return;
+    for (const key of Object.keys(loadAiRuns())) this.watchAiRun(key, cx);
+  }
+
+  /**
+   * Polls a stored run until it ends, then applies its result. Several copies of the
+   * panel may watch the same run; the one holding the lease polls, the others wait
+   * and take over when the lease goes stale (that copy was reloaded or closed).
+   */
+  watchAiRun(key, cx) {
+    if (checking() || this.aiWatchers.has(key) || !loadAiRun(key)) return;
+    this.aiWatchers.add(key);
+    cx.spawn(async (cx) => {
+      let watchedRunId = null;
+      try {
+        for (let tick = 0; ; tick++) {
+          const run = loadAiRun(key);
+          if (!run || (watchedRunId && run.runId !== watchedRunId)) {
+            // Finished, failed or cancelled by another copy: show what it stored.
+            if (this.repoKey === key) {
+              this.review = loadReview(key);
+              this.syncCurrentBadge();
+            }
+            cx.notify();
+            if (!run) return;
+          }
+          watchedRunId = run.runId;
+          const now = Date.now();
+          const leasedElsewhere =
+            run.ownerId &&
+            run.ownerId !== this.instanceId &&
+            now - (run.heartbeatAt || 0) < AI_RUN_LEASE_MS;
+
+          if (!leasedElsewhere) {
+            updateAiRun(key, run.runId, { ownerId: this.instanceId, heartbeatAt: now });
+            const poll = await pollDetachedRun({
+              runDir: run.runDir,
+              wrapperPid: run.wrapperPid,
+              on: run.on,
+              checkLiveness: tick % DETACHED_LIVENESS_TICKS === DETACHED_LIVENESS_TICKS - 1,
+            });
+            const timedOut =
+              poll.state === "running" &&
+              run.timeoutMinutes > 0 &&
+              Date.now() - run.startedAt >= run.timeoutMinutes * 60_000;
+
+            if (poll.state !== "running" || timedOut) {
+              const lookup = loadAiLookup(run.runId);
+              let outcome;
+              if (timedOut) {
+                await killDetachedRun(run);
+                outcome = { error: new Error(timeoutMessage(run.command, run.timeoutMinutes)) };
+              } else {
+                const out = await readDetachedRunOutput(run);
+                if (poll.state === "dead") {
+                  outcome = { error: new Error(deadRunMessage(run.command, out.stderr)) };
+                } else {
+                  try {
+                    outcome = { result: finishAiReview({ code: poll.code, ...out }, { ...run, lookup }) };
+                  } catch (err) {
+                    outcome = { error: err };
+                  }
+                }
+              }
+              // Synchronous from here: store the outcome, then drop the run, so a copy that
+              // sees the run gone always finds the result (or error) already stored.
+              if (loadAiRun(key)?.runId !== run.runId) continue; // cancelled meanwhile
+              if (outcome.result) this.applyAiResult(key, run, outcome.result);
+              else this.failAiRun(key, run, outcome.error);
+              takeAiRun(key, run.runId);
+              if (this.repoKey === key) this.syncCurrentBadge();
+              cx.notify();
+              return;
+            }
+          }
+          await cx.sleep(DETACHED_POLL_MS);
+          cx.notify();
+        }
+      } finally {
+        this.aiWatchers.delete(key);
+      }
+    });
+  }
+
+  applyAiResult(key, run, result) {
+    const isViewing = this.repoKey === key && Boolean(this.repo && !this.repo.error);
+    const baseReview = loadReview(key);
+    const aiReviewId = `ai-rev-${Date.now()}`;
+    const taggedComments = result.comments.map((c) => ({ ...c, aiReviewId, provider: result.provider || "agy" }));
+    // Replace previous pending AI comments while keeping human comments and sent/resolved history
+    const keptComments = baseReview.comments.filter((c) => !(c.source === "ai" && c.status === "pending"));
+    const name = reviewerName(result.provider);
+    const aiReviewEntry = {
+      id: aiReviewId,
+      verdict: "ai_review",
+      summary: result.summary,
+      commentCount: taggedComments.length,
+      provider: result.provider || "agy",
+      effort: result.effort,
+      model: result.model,
+      modelLabel: result.modelLabel,
+      usedRepoInstruction: result.usedRepoInstruction,
+      fileCount: result.fileCount,
+      agentAddress: null,
+      agentName: name,
+      createdAt: Date.now(),
+    };
+    const nextReview = {
+      ...baseReview,
+      comments: [...keptComments, ...taggedComments],
+      reviews: [aiReviewEntry, ...baseReview.reviews],
+      dismissedAiReviewId: null,
+    };
+    saveReview(key, nextReview);
+
+    const countText =
+      taggedComments.length > 0
+        ? `${taggedComments.length} inline comment${taggedComments.length === 1 ? "" : "s"} queued`
+        : "no inline issues found";
+    const modelInfo = result.model ? `${result.modelLabel || result.model} · ` : "";
+    const body = `${name} (${modelInfo}${result.effort}${
+      result.usedRepoInstruction ? " + REVIEW.md" : ""
+    }): ${countText}.`;
+
+    if (isViewing) {
+      this.review = nextReview;
+      this.aiBannerExpanded = true;
+      this.notice = `AI Review complete · ${body}`;
+      this.noticeLevel = "success";
+      this.syncCurrentBadge();
+    }
+    notify({
+      title: isViewing ? "AI Review complete" : `AI Review complete (${run?.repoName || "PR"})`,
+      body,
+      level: "success",
+    });
+  }
+
+  failAiRun(key, run, err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    saveAiError(key, { message: msg, failedAt: Date.now() });
+    const isViewing = this.repoKey === key && Boolean(this.repo && !this.repo.error);
+    if (isViewing) {
+      this.notice = `AI review failed: ${msg}`;
+      this.noticeLevel = "error";
+      this.syncCurrentBadge();
+    }
+    notify({
+      title: isViewing ? "AI Review failed" : `AI Review failed (${run?.repoName || "PR"})`,
+      body: msg,
+      level: "error",
     });
   }
 
@@ -1501,6 +1714,7 @@ export default class PartialGithubPR extends View {
       comments,
     });
     const { target } = resolveTarget(this.selectedTarget);
+    const key = this.repoKey;
 
     if (!target) {
       cx.write_to_clipboard(prompt);
@@ -1518,11 +1732,8 @@ export default class PartialGithubPR extends View {
 
     cx.spawn(async (cx) => {
       try {
-        await dispatchReviewToAgent(target.address, prompt);
+        const sendRes = await this.sendToAgent(target, prompt, cx);
         const sentIds = new Set(comments.filter((c) => c.status === "pending").map((c) => c.id));
-        const updatedComments = this.review.comments.map((c) =>
-          sentIds.has(c.id) ? { ...c, status: "sent" } : c
-        );
         const reviewEntry = {
           id: `r-${Date.now()}`,
           verdict: "submit",
@@ -1532,27 +1743,29 @@ export default class PartialGithubPR extends View {
           agentName: target.name,
           createdAt: Date.now(),
         };
-        this.review = {
-          ...this.review,
+        const stillShown = this.updateReviewFor(key, (base) => ({
+          ...base,
           status: "submitted",
-          comments: updatedComments,
-          reviews: [reviewEntry, ...this.review.reviews],
+          comments: base.comments.map((c) => (sentIds.has(c.id) ? { ...c, status: "sent" } : c)),
+          reviews: [reviewEntry, ...base.reviews],
           dismissedAiReviewId: rev.id,
-        };
+        }));
         if (userNote) {
-          this.reviewText = "";
-          this.reviewInput.set_value("");
-          this.reviewInput.blur();
-          if (this.repoKey) this.reviewDrafts.delete(this.repoKey);
+          if (stillShown) {
+            this.reviewText = "";
+            this.reviewInput.set_value("");
+            this.reviewInput.blur();
+          }
+          if (key) this.reviewDrafts.delete(key);
         }
         this.reactionNote = null;
-        this.persistReview();
 
         const body = `Sent AI review to ${target.name} (${target.address})${
           comments.length ? ` with ${comments.length} finding${comments.length === 1 ? "" : "s"}` : ""
         }.`;
         this.notice = `AI review sent · ${body}`;
         this.noticeLevel = "success";
+        this.noteIfNotStarted(sendRes, target);
         notify({
           title: "AI review sent",
           body,
@@ -1604,13 +1817,11 @@ export default class PartialGithubPR extends View {
     }
 
     const prompt = buildReviewPrompt({ verdict, repo: this.repo, summary, comments: commentsToSend });
+    const key = this.repoKey;
 
     const finalize = (sentTo) => {
       const nextStatus = verdict === "create_pr" ? "pr_created" : "submitted";
       const sentIds = new Set(commentsToSend.map((c) => c.id));
-      const updatedComments = sentIds.size
-        ? this.review.comments.map((c) => (sentIds.has(c.id) ? { ...c, status: "sent" } : c))
-        : this.review.comments;
       const reviewEntry = {
         id: `r-${Date.now()}`,
         verdict,
@@ -1620,26 +1831,29 @@ export default class PartialGithubPR extends View {
         agentName: sentTo?.name ?? null,
         createdAt: Date.now(),
       };
-      const latestAi = this.latestAiReview();
-      const dismissAi =
-        verdict === "submit" &&
-        latestAi &&
-        commentsToSend.some((c) => c.source === "ai")
-          ? latestAi.id
-          : this.review.dismissedAiReviewId;
-      this.review = {
-        ...this.review,
-        status: nextStatus,
-        comments: updatedComments,
-        reviews: [reviewEntry, ...this.review.reviews],
-        dismissedAiReviewId: dismissAi,
-      };
-      this.reviewText = "";
-      this.reviewInput.set_value("");
-      this.reviewInput.blur();
-      if (this.repoKey) this.reviewDrafts.delete(this.repoKey);
+      const stillShown = this.updateReviewFor(key, (base) => {
+        const latestAi = (base.reviews ?? []).find((r) => r?.verdict === "ai_review") ?? null;
+        const dismissAi =
+          verdict === "submit" && latestAi && commentsToSend.some((c) => c.source === "ai")
+            ? latestAi.id
+            : base.dismissedAiReviewId;
+        return {
+          ...base,
+          status: nextStatus,
+          comments: sentIds.size
+            ? base.comments.map((c) => (sentIds.has(c.id) ? { ...c, status: "sent" } : c))
+            : base.comments,
+          reviews: [reviewEntry, ...base.reviews],
+          dismissedAiReviewId: dismissAi,
+        };
+      });
+      if (stillShown) {
+        this.reviewText = "";
+        this.reviewInput.set_value("");
+        this.reviewInput.blur();
+      }
+      if (key) this.reviewDrafts.delete(key);
       this.reactionNote = null;
-      this.persistReview();
 
       const label = verdict === "create_pr" ? "Create PR requested" : "Review submitted";
       const body = sentTo
@@ -1675,8 +1889,9 @@ export default class PartialGithubPR extends View {
 
     cx.spawn(async (cx) => {
       try {
-        await dispatchReviewToAgent(target.address, prompt);
+        const sendRes = await this.sendToAgent(target, prompt, cx);
         finalize(target);
+        this.noteIfNotStarted(sendRes, target);
       } catch (err) {
         cx.write_to_clipboard(prompt);
         this.notice = `Could not send to ${target.address} (${err}). Review copied to clipboard.`;
@@ -1761,8 +1976,13 @@ export default class PartialGithubPR extends View {
       this.review.status !== "open" ||
       this.review.comments.length > 0 ||
       this.review.reviews.length > 0;
-    const modelFamilies = groupAgyModels(this.aiModels);
-    const resolvedAi = resolveAgySelection(this.aiConfig.model, this.aiConfig.effort, this.aiModels);
+    const resolvedAi = resolveReviewerSelection(this.aiConfig, this.aiModels);
+    const provider = resolvedAi.provider;
+    const reviewer = reviewerName(provider);
+    const modelFamilies =
+      provider === "claude"
+        ? CLAUDE_MODELS.map((m) => ({ key: m.key, shortLabel: m.label, displayName: `Claude ${m.label} (latest)` }))
+        : groupAgyModels(this.aiModels);
     const effort = resolvedAi.effortArg;
     const effortLabel = effort === "xhigh" ? "XHigh" : "High";
     const instructionChanged = (this.aiConfig.instruction || "") !== DEFAULT_AI_INSTRUCTION;
@@ -1799,7 +2019,7 @@ export default class PartialGithubPR extends View {
               .text_color(t.foreground)
               .child(repo?.title || (this.loading ? "Loading pull request…" : "Partial GitHub PR"))
           )
-          // Split AI Review button (agy + model + high/xhigh + custom instruction)
+          // Split AI Review button (agy or Claude + model + high/xhigh + custom instruction)
           .child(
             h_flex()
               .flex_none()
@@ -1823,8 +2043,8 @@ export default class PartialGithubPR extends View {
                   )
                   .tooltip(
                     aiReviewing
-                      ? `agy review (${resolvedAi.buttonLabel} · timeout ${timeoutLabel}) in progress — click to view or cancel`
-                      : `Run agy review (${runTooltipModel}--effort ${effort} · timeout ${timeoutLabel}) on ${
+                      ? `${reviewer} review (${activeRun.targetLabel || resolvedAi.buttonLabel} · timeout ${timeoutLabel}) in progress — click to view or cancel`
+                      : `Run ${reviewer} review (${runTooltipModel}--effort ${effort} · timeout ${timeoutLabel}) on ${
                           isFiltered ? `${filteredFiles.length} filtered` : `${files.length}`
                         } file${(isFiltered ? filteredFiles.length : files.length) === 1 ? "" : "s"}`
                   )
@@ -1865,13 +2085,13 @@ export default class PartialGithubPR extends View {
                   .text_color(t.accent)
                   .hover((s) => s.bg(alpha(t.accent, "2c")))
                   .cursor_pointer()
-                  .tooltip("Configure agy review (model, High/XHigh, custom instruction)")
+                  .tooltip("Configure AI review (agy or Claude, model, High/XHigh, custom instruction)")
                   .on_mouse_down("left", stop)
                   .on_click((_e, cx) => {
                     this.aiPopoverOpen = !this.aiPopoverOpen;
                     this.basePickerOpen = false;
                     this.targetPickerOpen = false;
-                    if (this.aiPopoverOpen && !this.aiModelsFetched) {
+                    if (this.aiPopoverOpen && provider === "agy" && !this.aiModelsFetched) {
                       this.refreshAiModels(cx, false);
                     } else {
                       cx.notify();
@@ -2126,7 +2346,38 @@ export default class PartialGithubPR extends View {
                 .gap(6)
                 .items_center()
                 .child(svg("mods/partial-github-pr/sparkle.svg").size(12).text_color(t.accent))
-                .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("agy Review"))
+                .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("AI Review"))
+                .child(
+                  h_flex()
+                    .h(20)
+                    .p(1)
+                    .gap(1)
+                    .items_center()
+                    .rounded(5)
+                    .bg(t.raised)
+                    .border_1()
+                    .border_color(t.border)
+                    .children(
+                      ["agy", "claude"].map((p) => {
+                        const on = provider === p;
+                        return div()
+                          .id(`pr-ai-provider-${p}`)
+                          .h_full()
+                          .px(7)
+                          .flex()
+                          .items_center()
+                          .rounded(4)
+                          .text_size(10.5)
+                          .when(on, (c) => c.bg(alpha(t.accent, "2a")).font_semibold().text_color(t.foreground))
+                          .when(!on, (c) =>
+                            c.text_color(t.muted).hover((st) => st.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+                          )
+                          .tooltip(p === "claude" ? "Review with the Claude CLI (claude -p)" : "Review with agy (agy -p)")
+                          .on_click((_e, cx) => this.setAiProvider(p, cx))
+                          .child(reviewerName(p));
+                      })
+                    )
+                )
                 .child(
                   div()
                     .px(5)
@@ -2177,9 +2428,9 @@ export default class PartialGithubPR extends View {
                         .font_family(settings().font_family ?? "JetBrains Mono")
                         .text_size(10)
                         .text_color(t.muted)
-                        .child(resolvedAi.modelArg || "agy default")
+                        .child(resolvedAi.modelArg || `${reviewer} default`)
                     )
-                    .child(
+                    .when(provider === "agy", (row) => row.child(
                       div()
                         .id("pr-ai-models-refresh")
                         .size(18)
@@ -2197,7 +2448,7 @@ export default class PartialGithubPR extends View {
                             ? svg("mods/workspace-chrome/spinner.svg").size(10).text_color(t.working).spin(900)
                             : svg("mods/partial-github-pr/refresh.svg").size(10)
                         )
-                    )
+                    ))
                 )
                 .child(
                   h_flex()
@@ -2220,7 +2471,7 @@ export default class PartialGithubPR extends View {
                           c.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
                         )
                         .cursor_pointer()
-                        .tooltip("Use agy default model")
+                        .tooltip(`Use the ${reviewer} default model`)
                         .on_click((_e, cx) => this.setAiModel("", cx))
                         .child("Default")
                     )
@@ -2370,8 +2621,8 @@ export default class PartialGithubPR extends View {
                       .cursor_pointer()
                       .tooltip(
                         mins === 0
-                          ? "Wait until agy finishes or you cancel"
-                          : `Allow agy review to run up to ${mins} minutes`
+                          ? `Wait until ${reviewer} finishes or you cancel`
+                          : `Allow the ${reviewer} review to run up to ${mins} minutes`
                       )
                       .on_click((_e, cx) => this.setAiTimeout(mins, cx))
                       .child(label);
@@ -2965,7 +3216,7 @@ export default class PartialGithubPR extends View {
                 .font_semibold()
                 .text_color(t.accent)
                 .child(svg("mods/partial-github-pr/sparkle.svg").size(9))
-                .child("agy")
+                .child(reviewerName(c.provider))
             )
           )
           .when(Boolean(c.severity), (el) =>
@@ -3068,7 +3319,7 @@ export default class PartialGithubPR extends View {
             .font_medium()
             .text_color(t.foreground)
             .child(
-              `AI Review running (${activeRun.targetLabel || "agy"}) on ${scopeText}${
+              `AI Review running (${activeRun.targetLabel || reviewerName(activeRun.provider)}) on ${scopeText}${
                 elapsed ? ` · ${elapsed}` : ""
               }…`
             )
@@ -3150,7 +3401,7 @@ export default class PartialGithubPR extends View {
             .cursor_pointer()
             .tooltip("Dismiss")
             .on_click((_e, cx) => {
-              if (this.repoKey) this.aiErrors.delete(this.repoKey);
+              clearAiError(this.repoKey);
               cx.notify();
             })
             .child(svg("mods/partial-github-pr/x.svg").size(10))
@@ -3179,7 +3430,9 @@ export default class PartialGithubPR extends View {
 
     const modelShort = rev.modelLabel || rev.model || null;
     const meta = [
-      modelShort ? `${modelShort} · ${rev.effort || "high"}` : `agy · ${rev.effort || "high"}`,
+      modelShort
+        ? `${reviewerName(rev.provider)} ${modelShort} · ${rev.effort || "high"}`
+        : `${reviewerName(rev.provider)} · ${rev.effort || "high"}`,
       rev.usedRepoInstruction ? "REVIEW.md" : null,
       formatTimeAgo(rev.createdAt) || null,
     ]
@@ -3580,7 +3833,7 @@ export default class PartialGithubPR extends View {
                     : "Submitted";
                   const aiMeta = isAiReview
                     ? [
-                        `agy · ${rev.effort || "high"}`,
+                        `${reviewerName(rev.provider)} · ${rev.effort || "high"}`,
                         rev.model ? rev.model : null,
                         rev.usedRepoInstruction ? "REVIEW.md" : null,
                       ]

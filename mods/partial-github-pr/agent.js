@@ -159,6 +159,16 @@ function parseHcJson(stdout) {
   }
 }
 
+/**
+ * Pastes the prompt into the terminal and presses Enter via `hc send`.
+ *
+ * `hc send` waits while a person has an unsent draft in that terminal (up to 60 s after
+ * their last key) and delivers right after they send or clear it, so the call can take a
+ * while; callers should say so. It never presses an extra Enter on its own: `hc keys`
+ * does not wait for a draft, so a blind Enter could submit whatever the developer is
+ * typing. When the agent did not start (`started === false`), callers tell the
+ * developer to check the terminal instead.
+ */
 export async function dispatchReviewToAgent(targetAddress, promptText) {
   const res = await hc(["send", "--json", targetAddress, promptText]);
   if (res.code !== 0) {
@@ -166,19 +176,14 @@ export async function dispatchReviewToAgent(targetAddress, promptText) {
     throw new Error(err);
   }
   const parsed = parseHcJson(res.stdout);
-  let retriedEnter = false;
-  // Some TUI agents (e.g. Claude Code on long multi-line bracketed pastes) can absorb the
-  // initial Enter sent right after paste, leaving the prompt unsubmitted in the input buffer.
-  // When hc reports started === false on a non-working agent, send a follow-up Enter key.
-  if (parsed && parsed.started === false && parsed.status !== "working") {
-    const keyRes = await hc(["keys", targetAddress, "enter"]).catch(() => null);
-    retriedEnter = Boolean(keyRes && keyRes.code === 0);
-  }
+  const started = parsed?.started ?? null;
+  const status = parsed?.status ?? null;
   return {
     ...res,
-    started: parsed?.started ?? null,
-    status: parsed?.status ?? null,
+    started,
+    status,
     turn: parsed?.turn ?? null,
-    retriedEnter,
+    // Agent reports status but did not pick the text up: it may still sit in its input.
+    notStarted: started === false && status !== "working",
   };
 }
